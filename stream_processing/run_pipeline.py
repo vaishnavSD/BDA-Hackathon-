@@ -13,7 +13,7 @@ telemetry_schema=StructType([StructField("schema_version",StringType()),StructFi
 production_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("event",StringType()),StructField("quantity",IntegerType()),StructField("operator_id",StringType())])
 
 def source(spark,topic,schema):
-    raw=spark.readStream.format("kafka").option("kafka.bootstrap.servers",KAFKA).option("subscribe",topic).option("startingOffsets","latest").option("failOnDataLoss","false").load()
+    raw=spark.readStream.format("kafka").option("kafka.bootstrap.servers",KAFKA).option("subscribe",topic).option("startingOffsets","earliest").option("failOnDataLoss","false").load()
     parsed=raw.select(from_json(col("value").cast("string"),schema).alias("v")).select("v.*")
     ts=col("event_time") if "event_time" in parsed.columns else col("timestamp")
     return parsed.withColumn("event_time",to_timestamp(ts)).withColumn("ingested_at",current_timestamp()).filter(col("event_id").isNotNull() & col("machine_id").isNotNull() & col("plant_id").isNotNull() & col("event_time").isNotNull())
@@ -47,7 +47,7 @@ def main():
     telemetry_q=telemetry.writeStream.foreachBatch(lambda d,b:persist_batch(d,b,"telemetry")).option("checkpointLocation",CHECKPOINT+"/telemetry").trigger(processingTime="2 seconds").start()
     production_q=production.writeStream.foreachBatch(lambda d,b:persist_batch(d,b,"production")).option("checkpointLocation",CHECKPOINT+"/production").trigger(processingTime="2 seconds").start()
     metrics=production.groupBy("plant_id",window("event_time","1 minute"),"event").agg(count("*").alias("event_count"))
-    metrics_q=metrics.writeStream.outputMode("update").format("parquet").option("path",DATA+"/silver/production_windows").option("checkpointLocation",CHECKPOINT+"/production_windows").start()
+    metrics_q=metrics.writeStream.outputMode("append").format("parquet").option("path",DATA+"/silver/production_windows").option("checkpointLocation",CHECKPOINT+"/production_windows").start()
     spark.streams.awaitAnyTermination()
 
 if __name__=="__main__": main()
