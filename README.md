@@ -47,6 +47,12 @@ BDA-Hackathon-/
 ├── ml_models/           # Model training, evaluation, artifacts and inference
 ├── backend/             # FastAPI services, APIs and WebSocket endpoints
 ├── frontend/            # FactoryPulse web dashboard
+├── docker/
+│   └── README.md        # Docker setup, service endpoints and commands
+├── docker-compose.yml   # Local Kafka, Redis, PostgreSQL and Spark services
+├── .env.example         # Shared local configuration template (no real secrets)
+├── .dockerignore
+├── .gitignore
 └── README.md
 ```
 
@@ -148,18 +154,68 @@ Example machine event:
 
 Treat this as an initial contract; changes must be coordinated between simulator, Kafka, Spark, ML and backend contributors.
 
-## Local development
+## Local development with Docker
 
-1. Install Git, Python and Docker Desktop (with Docker Compose).
-2. Clone the repository and create a feature branch for your task.
-3. Create a local `.env` file from a future `.env.example`; do not commit secrets.
-4. Start local infrastructure when the team adds the Compose configuration.
-5. Run the simulator and verify events reach Kafka.
-6. Run the streaming job and verify processed outputs and alerts.
-7. Run batch ETL against sample historical data and inspect Bronze, Silver and Gold outputs.
-8. Start the backend and frontend and verify API and WebSocket updates.
+The project uses Docker Compose so all team members can start the same local infrastructure on Windows, macOS or Linux without installing Kafka, Redis, PostgreSQL or Spark individually.
 
-Exact commands will be added as executable configurations and application entry points are implemented. Do not assume placeholder folders are runnable yet.
+### Prerequisites
+- Git
+- Docker Desktop (Windows/macOS) or Docker Engine with the Docker Compose v2 plugin (Linux)
+- At least 8 GB RAM available to Docker is recommended for the current Kafka + Spark + Redis + PostgreSQL stack
+
+### Start the local infrastructure
+
+Clone the repository, open a terminal in its root folder, and run:
+
+```bash
+cp .env.example .env
+docker compose up -d
+docker compose ps
+```
+
+On Windows PowerShell, use `Copy-Item .env.example .env` instead of `cp`.
+
+The current Compose setup starts:
+- **Kafka** – single-node KRaft broker for local event ingestion (3 default topic partitions).
+- **Spark** – standalone master and one worker for batch and streaming development.
+- **Redis** – local hot-state/cache store.
+- **PostgreSQL** – local relational database.
+
+Useful commands:
+
+```bash
+docker compose logs -f                 # View all service logs
+docker compose logs -f kafka           # View Kafka logs
+docker compose down                    # Stop containers; keep data
+docker compose down -v                 # Stop containers and delete local persisted data
+```
+
+Service URLs, Kafka topic creation, troubleshooting and additional commands are documented in [docker/README.md](docker/README.md).
+
+### Connection addresses
+
+When code runs directly on your computer, use `localhost`:
+- Kafka: `localhost:9092`
+- Redis: `localhost:6379`
+- PostgreSQL: `localhost:5432`
+- Spark UI: `http://localhost:8080`
+
+When code runs inside Docker Compose, use service names:
+- Kafka: `kafka:9092`
+- Redis: `redis:6379`
+- PostgreSQL: `postgres:5432`
+- Spark master: `spark://spark-master:7077`
+
+### Development workflow
+1. Start Docker services using the commands above.
+2. Build the simulator and publish sample events to Kafka.
+3. Implement Kafka topic configuration and validate messages.
+4. Run Spark streaming and batch jobs against the local services.
+5. Add ML model training and inference code.
+6. Build and run the FastAPI backend and React frontend.
+7. Test the complete event-to-dashboard flow.
+
+The simulator, backend and frontend are not containerized yet because their application entry points and dependency manifests are still to be created. Their Dockerfiles and Compose services should be added alongside those implementations.
 
 ## Team collaboration
 
