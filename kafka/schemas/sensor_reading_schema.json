@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FactoryPulse Sensor Reading",
+  "type": "object",
+  "properties": {
+    "machine_id": {
+      "type": "string"
+    },
+    "plant_id": {
+      "type": "string"
+    },
+    "temperature_c": {
+      "type": "number"
+    },
+    "vibration_mm_s": {
+      "type": "number"
+    },
+    "rpm": {
+      "type": "integer"
+    },
+    "current_a": {
+      "type": "number"
+    },
+    "pressure_bar": {
+      "type": "number"
+    },
+    "health": {
+      "type": "number"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["RUNNING", "FAULT"]
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "event_id": {
+      "type": "string"
+    },
+    "event_time": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "machine_id",
+    "plant_id",
+    "temperature_c",
+    "vibration_mm_s",
+    "rpm",
+    "current_a",
+    "pressure_bar",
+    "health",
+    "status",
+    "timestamp",
+    "event_id",
+    "event_time"
+  ],
+  "additionalProperties": false
+}

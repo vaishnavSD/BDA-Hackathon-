@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FactoryPulse Machine Event",
+  "type": "object",
+  "properties": {
+    "machine_id": {
+      "type": "string"
+    },
+    "plant_id": {
+      "type": "string"
+    },
+    "event": {
+      "type": "string",
+      "enum": ["START", "PRODUCTION", "REJECTION", "FAULT"]
+    },
+    "code": {
+      "type": ["string", "null"]
+    },
+    "operator_id": {
+      "type": "string"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "event_id": {
+      "type": "string"
+    },
+    "event_time": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "machine_id",
+    "plant_id",
+    "event",
+    "code",
+    "operator_id",
+    "timestamp",
+    "event_id",
+    "event_time"
+  ],
+  "additionalProperties": false
+}
