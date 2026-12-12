@@ -217,6 +217,134 @@ When code runs inside Docker Compose, use service names:
 
 The simulator, backend and frontend are not containerized yet because their application entry points and dependency manifests are still to be created. Their Dockerfiles and Compose services should be added alongside those implementations.
 
+## Getting the project on your local machine (collaborators)
+
+Follow these steps if you are a team member joining the project for the first time.
+
+### 1. Accept the GitHub repository invitation
+1. The repository owner must add your GitHub username as a collaborator under **Repository → Settings → Collaborators**.
+2. Open the invitation notification/email from GitHub and accept it.
+3. Sign in to GitHub with the same account that received the invitation.
+4. Confirm that you can open the repository page: https://github.com/vaishnavSD/BDA-Hackathon-
+
+### 2. Install the required tools
+Install:
+- **Git** – to download and manage project changes.
+- **Docker Desktop** on Windows/macOS, or Docker Engine with the Docker Compose v2 plugin on Linux.
+- **VS Code** or another code editor.
+
+After installing Docker, start Docker Desktop and wait until its engine is running. Verify the tools:
+
+```bash
+git --version
+docker --version
+docker compose version
+```
+
+### 3. Clone the repository
+Open Terminal, PowerShell, or the VS Code terminal in the directory where you keep your projects. Run:
+
+```bash
+git clone https://github.com/vaishnavSD/BDA-Hackathon-.git
+cd BDA-Hackathon-
+```
+
+If GitHub asks for authentication, sign in through the browser/device flow or use an approved Git credential manager. Do not share passwords or personal access tokens with teammates.
+
+### 4. Create your local environment file
+Copy the example configuration:
+
+**Windows PowerShell**
+```powershell
+Copy-Item .env.example .env
+```
+
+**macOS/Linux**
+```bash
+cp .env.example .env
+```
+
+Keep your `.env` file local. It is ignored by Git; never commit it or put real passwords, tokens or AWS credentials in it. The example values are only for local development.
+
+### 5. Start the shared local infrastructure
+Make sure Docker Desktop / Docker Engine is running, then execute from the repository root:
+
+```bash
+docker compose up -d
+docker compose ps
+```
+
+The first run downloads the required container images and may take a few minutes. Check service logs if a container is not healthy:
+
+```bash
+docker compose logs -f
+```
+
+### 6. Open the project in VS Code
+From the repository root:
+
+```bash
+code .
+```
+
+If the `code` command is not available, open VS Code manually and choose **File → Open Folder**, then select the cloned `BDA-Hackathon-` directory.
+
+### 7. Create a feature branch before making changes
+Do not develop directly on `main`. Create a branch for your assigned task:
+
+```bash
+git switch main
+git pull origin main
+git switch -c feature/your-task
+```
+
+Examples: `feature/kafka`, `feature/spark-streaming`, `feature/ml`, `feature/backend`.
+
+After making changes, commit and push your branch:
+
+```bash
+git add .
+git commit -m "feat: describe your change"
+git push -u origin feature/your-task
+```
+
+Then open a Pull Request on GitHub and request a review before merging into `main`.
+
+### 8. Get teammates' latest changes
+Before starting new work, update your local main branch:
+
+```bash
+git switch main
+git pull origin main
+```
+
+To bring the latest main changes into your feature branch:
+
+```bash
+git switch feature/your-task
+git merge main
+```
+
+Resolve any merge conflicts, test your changes, and push the branch again.
+
+### 9. Stop Docker when finished
+To stop the local containers without deleting their persisted data:
+
+```bash
+docker compose down
+```
+
+**Warning:** `docker compose down -v` also deletes the local Kafka, Redis and PostgreSQL volumes. Do not use it unless you intentionally want to reset your local development data.
+
+### Collaborator checklist
+- [ ] Accepted the GitHub collaborator invitation.
+- [ ] Installed Git and Docker with Compose.
+- [ ] Cloned the repository.
+- [ ] Created a local `.env` file.
+- [ ] Started Docker Compose and checked the services.
+- [ ] Created a feature branch.
+- [ ] Know which folder/module they are responsible for.
+
 ## Team collaboration
 
 - Work on separate feature branches, for example `feature/simulator`, `feature/kafka`, `feature/spark-streaming`, `feature/batch-etl`, `feature/ml`, `feature/backend` and `feature/frontend`.
