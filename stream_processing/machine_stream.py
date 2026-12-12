@@ -5,7 +5,7 @@ from schemas import machine_schema
 from checkpoint_config import MACHINE_STREAM_CHECKPOINT
 
 KAFKA_SERVER = "kafka:9092"
-KAFKA_TOPIC = "machine-sensors"
+KAFKA_TOPIC = "machine-telemetry"
 
 spark = SparkSession.builder \
     .appName("FactoryPulseMachineStream") \
@@ -34,9 +34,10 @@ valid_stream = machine_stream.filter(
     col("event_id").isNotNull() &
     col("machine_id").isNotNull() &
     col("event_time").isNotNull() &
-    col("temperature").isNotNull() &
-    col("vibration").isNotNull()
+    col("temperature_c").isNotNull() &
+    col("vibration_mm_s").isNotNull()
 )
+
 
 # Display incoming sensor events
 query = valid_stream.writeStream \
