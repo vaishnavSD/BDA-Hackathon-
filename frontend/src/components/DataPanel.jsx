@@ -1,19 +1,27 @@
 import { AlertCircle, RefreshCw } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { getJson } from '../services/api'
 
 export function DataPanel({ title, endpoint, emptyTitle, emptyText, plantId }) {
   const [state, setState] = useState({ loading: true, error: '', data: null })
-  const load = async () => {
-    setState({ loading: true, error: '', data: null })
-    const isPlantScoped = endpoint === '/machines' || endpoint === '/metrics/live'
-    const scopedEndpoint = isPlantScoped && plantId
-      ? `${endpoint}?plant_id=${encodeURIComponent(plantId)}`
-      : endpoint
-    try { setState({ loading: false, error: '', data: await getJson(scopedEndpoint) }) }
+  const load = useCallback(async () => {
+    setState(previous => ({ ...previous, loading: true, error: '' }))
+    const scoped = (endpoint === '/machines' || endpoint === '/metrics/live') && plantId
+      ? `${endpoint}?plant_id=${encodeURIComponent(plantId)}` : endpoint
+    try { setState({ loading: false, error: '', data: await getJson(scoped) }) }
     catch (error) { setState({ loading: false, error: error.message, data: null }) }
-  }
-  useEffect(() => { load() }, [endpoint, plantId])
+  }, [endpoint, plantId])
+  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    const onLive = event => {
+      const type = event.detail?.type
+      if ((endpoint === '/metrics/live' && type === 'telemetry') ||
+          (endpoint === '/alerts' && type === 'alert') ||
+          (endpoint === '/analytics/production' && type === 'production')) load()
+    }
+    window.addEventListener('factorypulse:live', onLive)
+    return () => window.removeEventListener('factorypulse:live', onLive)
+  }, [endpoint, load])
   return <section className="panel data-panel">
     <div className="panel-heading"><div><span className="eyebrow">FACTORYPULSE DATA</span><h2>{title}</h2></div><button className="icon-button" onClick={load} aria-label={`Refresh ${title}`}><RefreshCw size={16} /></button></div>
     {state.loading ? <div className="state-block"><span className="spinner" /><strong>Loading {title.toLowerCase()}</strong></div>
