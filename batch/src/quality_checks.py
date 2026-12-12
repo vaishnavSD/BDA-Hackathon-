@@ -1,7 +1,7 @@
 """Fail-fast quality gate between Silver and Gold."""
 from pathlib import Path
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, count
+from pyspark.sql.functions import col
 
 ROOT=Path(__file__).resolve().parents[1]
 path=ROOT/"data"/"silver"/"ai4i2020"
@@ -16,7 +16,7 @@ try:
     missing=[name for name in required if name not in df.columns]
     if missing: raise ValueError(f"Missing required Silver columns: {missing}")
     nulls={name:df.filter(col(name).isNull()).count() for name in required}
-    bad={name,count for name,count in nulls.items() if count}
+    bad={name:value for name,value in nulls.items() if value}
     if bad: raise ValueError(f"Null values found in required columns: {bad}")
     duplicate_count=total-df.select("udi").distinct().count()
     if duplicate_count: raise ValueError(f"Duplicate UDI records remain: {duplicate_count}")
