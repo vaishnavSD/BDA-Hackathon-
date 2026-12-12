@@ -3,7 +3,6 @@ import { liveSocketUrl } from '../services/api'
 
 export function useLiveStatus() {
   const [status, setStatus] = useState('connecting')
-  const [events, setEvents] = useState([])
   useEffect(() => {
     let socket
     let timer
@@ -17,7 +16,7 @@ export function useLiveStatus() {
         try {
           const message = JSON.parse(event.data)
           if (message.type === 'status') setStatus(message.state)
-          else setEvents(previous => [message, ...previous].slice(0, 200))
+          else window.dispatchEvent(new CustomEvent('factorypulse:live', { detail: message }))
         } catch { /* Ignore malformed frames. */ }
       }
       socket.onerror = () => socket.close()
@@ -32,5 +31,5 @@ export function useLiveStatus() {
     connect()
     return () => { stopped = true; window.clearTimeout(timer); socket?.close() }
   }, [])
-  return { status, events }
+  return status
 }

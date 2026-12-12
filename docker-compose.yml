@@ -21,15 +21,14 @@ services:
     volumes: [kafka_data:/var/lib/kafka/data]
     networks: [factorypulse]
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      test: ["CMD-SHELL","/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
       interval: 10s
       timeout: 10s
       retries: 12
     restart: unless-stopped
   kafka-init:
     image: apache/kafka:3.9.1
-    depends_on:
-      kafka: {condition: service_healthy}
+    depends_on: {kafka: {condition: service_healthy}}
     volumes: ["./kafka/create_topics.sh:/scripts/create_topics.sh:ro"]
     entrypoint: ["/bin/bash","/scripts/create_topics.sh"]
     environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092, KAFKA_TOPIC_PARTITIONS: 3}
@@ -92,7 +91,8 @@ services:
     restart: unless-stopped
   streaming:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
-    command: ["/bin/bash","-lc","/opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
+    user: "0:0"
+    command: ["/bin/bash","-lc","pip install --no-cache-dir redis==5.2.1 && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
     environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092, REDIS_HOST: redis, FACTORYPULSE_DATA: /opt/factorypulse/data, CHECKPOINT_BASE_PATH: /opt/factorypulse/data/checkpoints}
     depends_on:
       kafka-init: {condition: service_completed_successfully}
@@ -101,8 +101,20 @@ services:
     volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./data:/opt/factorypulse/data"]
     networks: [factorypulse]
     restart: unless-stopped
+  airflow:
+    image: apache/airflow:2.10.5-python3.11
+    command: ["bash","-lc","pip install --no-cache-dir pyspark==3.5.6 && airflow standalone"]
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+    ports: ["${AIRFLOW_PORT:-8082}:8080"]
+    volumes: ["./airflow/dags:/opt/airflow/dags","./batch:/opt/factorypulse/batch"]
+    networks: [factorypulse]
+    restart: unless-stopped
   backend:
     build: {context: ./backend, dockerfile: Dockerfile}
+    command: ["bash","-lc","alembic upgrade head && python -m app.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-factorypulse}:${POSTGRES_PASSWORD:-factorypulse_local_only}@postgres:5432/${POSTGRES_DB:-factorypulse}
       REDIS_URL: redis://redis:6379/0
