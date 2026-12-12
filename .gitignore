@@ -34,3 +34,5 @@ ml_models/artifacts/
 .idea/
 .DS_Store
 Thumbs.db
+
+batch/data/
