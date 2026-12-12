@@ -3,8 +3,11 @@ import json
 import uuid
 import subprocess
 import sys
+from pathlib import Path
+from datetime import datetime, timezone
 
 from confluent_kafka import Producer
+from jsonschema import validate, ValidationError, FormatChecker
 
 from kafka.config import (
     KAFKA_BOOTSTRAP_SERVERS,
@@ -15,7 +18,18 @@ from kafka.config import (
 )
 
 
-# 1. Create Kafka Producer
+# 1. Load JSON schemas
+
+SCHEMA_DIR = Path(__file__).resolve().parent.parent / "schemas"
+
+with open(SCHEMA_DIR / "sensor_reading_schema.json", "r") as file:
+    SENSOR_SCHEMA = json.load(file)
+
+with open(SCHEMA_DIR / "machine_event_schema.json", "r") as file:
+    EVENT_SCHEMA = json.load(file)
+
+
+# 2. Create Kafka Producer
 
 def create_producer():
 
@@ -31,56 +45,17 @@ def create_producer():
     return producer
 
 
-# 2. Select topic according to event type
-
-def get_kafka_topic(message):
-
-    message_type = message.get("topic")
-    data = message.get("data", {})
-
-    if message_type == "sensor_reading":
-
-        return MACHINE_TELEMETRY_TOPIC
-
-    if message_type == "machine_event":
-
-        event = data.get("event")
-
-        if event == "FAULT":
-
-            return MACHINE_ALERTS_TOPIC
-
-        if event in ["START", "PRODUCTION", "REJECTION"]:
-
-            return PRODUCTION_EVENTS_TOPIC
-
-    return MACHINE_DLQ_TOPIC
-
-
 # 3. Delivery confirmation
 
 def delivery_report(error, message):
 
     if error is not None:
-
         print("Message delivery failed:", error)
 
 
 # 4. Send message to Kafka
 
-def publish_message(producer, message):
-
-    topic = get_kafka_topic(message)
-
-    data = message.get("data", {})
-
-    data["event_id"] = str(uuid.uuid4())
-
-    data["event_time"] = data.get("timestamp")
-
-    machine_id = data.get("machine_id", "UNKNOWN")
-
-    payload = json.dumps(data)
+def send_to_kafka(producer, topic, key, payload):
 
     while True:
 
@@ -88,26 +63,108 @@ def publish_message(producer, message):
 
             producer.produce(
                 topic=topic,
-                key=machine_id,
-                value=payload,
+                key=key,
+                value=json.dumps(payload),
                 callback=delivery_report
             )
 
             producer.poll(0)
 
-            return topic
+            return
 
         except BufferError:
 
+            print("Kafka queue full. Waiting...")
             producer.poll(1)
 
 
-# 5. Run simulator and publish messages
+# 5. Validate and route messages
+
+def publish_message(producer, message):
+
+    machine_id = "UNKNOWN"
+
+    try:
+
+        if not isinstance(message, dict):
+            raise ValueError("Message must be a dictionary")
+
+        message_type = message.get("topic")
+        data = message.get("data")
+
+        if not isinstance(data, dict):
+            raise ValueError("Message data must be a dictionary")
+
+        data = data.copy()
+
+        data["event_id"] = str(uuid.uuid4())
+        data["event_time"] = data.get("timestamp")
+
+        machine_id = data.get("machine_id", "UNKNOWN")
+
+        if message_type == "sensor_reading":
+
+            validate(
+                instance=data,
+                schema=SENSOR_SCHEMA,
+                format_checker=FormatChecker()
+            )
+
+            topic = MACHINE_TELEMETRY_TOPIC
+
+        elif message_type == "machine_event":
+
+            validate(
+                instance=data,
+                schema=EVENT_SCHEMA,
+                format_checker=FormatChecker()
+            )
+
+            event = data.get("event")
+
+            if event == "FAULT":
+                topic = MACHINE_ALERTS_TOPIC
+
+            elif event in ["START", "PRODUCTION", "REJECTION"]:
+                topic = PRODUCTION_EVENTS_TOPIC
+
+            else:
+                raise ValueError("Unsupported machine event")
+
+        else:
+            raise ValueError("Unsupported message type")
+
+        send_to_kafka(producer, topic, machine_id, data)
+
+        return topic
+
+    except (ValidationError, ValueError) as error:
+
+        print("Invalid message:", error)
+
+        dlq_message = {
+            "original_message": message,
+            "validation_error": str(error),
+            "received_at": datetime.now(timezone.utc).isoformat()
+        }
+
+        send_to_kafka(
+            producer,
+            MACHINE_DLQ_TOPIC,
+            machine_id,
+            dlq_message
+        )
+
+        return MACHINE_DLQ_TOPIC
+
+
+# 6. Run simulator and publish messages
 
 def run():
 
     producer = create_producer()
 
+    print("FactoryPulse JSON schemas loaded successfully!")
     print("Starting FactoryPulse Simulator...")
 
     process = subprocess.Popen(
@@ -127,9 +184,7 @@ def run():
 
             line = line.strip()
 
-            # Ignore debug messages
             if not line.startswith("{"):
-
                 continue
 
             try:
@@ -141,22 +196,32 @@ def run():
                 count += 1
 
                 if count <= 5:
-
-                    print(
-                        f"Message sent to {topic}"
-                    )
+                    print(f"Message sent to {topic}")
 
                 if count % 100 == 0:
 
                     producer.flush()
 
                     print(
-                        f"Total messages published: {count}"
+                        f"Total messages processed: {count}"
                     )
 
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as error:
 
-                print("Invalid JSON message received")
+                print("Invalid JSON received:", error)
+
+                dlq_message = {
+                    "raw_message": line,
+                    "validation_error": "Invalid JSON",
+                    "received_at": datetime.now(timezone.utc).isoformat()
+                }
+
+                send_to_kafka(
+                    producer,
+                    MACHINE_DLQ_TOPIC,
+                    "UNKNOWN",
+                    dlq_message
+                )
 
     except KeyboardInterrupt:
 
@@ -165,18 +230,15 @@ def run():
     finally:
 
         process.terminate()
-
         process.wait()
 
         remaining = producer.flush(10)
 
         if remaining:
-
             print("Messages still pending:", remaining)
 
         print("Kafka Producer Stopped!")
 
 
 if __name__ == "__main__":
-
     run()
