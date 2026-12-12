@@ -3,6 +3,7 @@ import { liveSocketUrl } from '../services/api'
 
 export function useLiveStatus() {
   const [status, setStatus] = useState('connecting')
+  const [events, setEvents] = useState([])
   useEffect(() => {
     let socket
     let timer
@@ -16,7 +17,8 @@ export function useLiveStatus() {
         try {
           const message = JSON.parse(event.data)
           if (message.type === 'status') setStatus(message.state)
-        } catch { /* Ignore malformed status frames. */ }
+          else setEvents(previous => [message, ...previous].slice(0, 200))
+        } catch { /* Ignore malformed frames. */ }
       }
       socket.onerror = () => socket.close()
       socket.onclose = () => {
@@ -28,11 +30,7 @@ export function useLiveStatus() {
       }
     }
     connect()
-    return () => {
-      stopped = true
-      window.clearTimeout(timer)
-      socket?.close()
-    }
+    return () => { stopped = true; window.clearTimeout(timer); socket?.close() }
   }, [])
-  return status
+  return { status, events }
 }

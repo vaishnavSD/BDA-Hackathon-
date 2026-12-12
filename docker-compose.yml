@@ -1,12 +1,9 @@
 name: factorypulse
-
 services:
   kafka:
     image: apache/kafka:3.9.1
-    container_name: factorypulse-kafka
     hostname: kafka
-    ports:
-      - "${KAFKA_EXTERNAL_PORT:-9092}:9094"
+    ports: ["${KAFKA_EXTERNAL_PORT:-9092}:9094"]
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -19,107 +16,114 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_NUM_PARTITIONS: 3
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-    volumes:
-      - kafka_data:/var/lib/kafka/data
-    networks:
-      - factorypulse
+    volumes: [kafka_data:/var/lib/kafka/data]
+    networks: [factorypulse]
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
       interval: 10s
       timeout: 10s
       retries: 12
-      start_period: 20s
     restart: unless-stopped
-
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka: {condition: service_healthy}
+    volumes: ["./kafka/create_topics.sh:/scripts/create_topics.sh:ro"]
+    entrypoint: ["/bin/bash","/scripts/create_topics.sh"]
+    environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092, KAFKA_TOPIC_PARTITIONS: 3}
+    networks: [factorypulse]
+    restart: "no"
   redis:
     image: redis:7-alpine
-    container_name: factorypulse-redis
-    ports:
-      - "${REDIS_EXTERNAL_PORT:-6379}:6379"
-    volumes:
-      - redis_data:/data
-    command: ["redis-server", "--appendonly", "yes"]
-    networks:
-      - factorypulse
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+    ports: ["${REDIS_EXTERNAL_PORT:-6379}:6379"]
+    volumes: [redis_data:/data]
+    command: ["redis-server","--appendonly","yes"]
+    networks: [factorypulse]
+    healthcheck: {test: ["CMD","redis-cli","ping"], interval: 10s, timeout: 5s, retries: 5}
     restart: unless-stopped
-
   postgres:
     image: postgres:16-alpine
-    container_name: factorypulse-postgres
-    ports:
-      - "${POSTGRES_EXTERNAL_PORT:-5432}:5432"
+    ports: ["${POSTGRES_EXTERNAL_PORT:-5432}:5432"]
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-factorypulse}
       POSTGRES_USER: ${POSTGRES_USER:-factorypulse}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factorypulse_local_only}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    networks:
-      - factorypulse
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    networks: [factorypulse]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-factorypulse} -d ${POSTGRES_DB:-factorypulse}"]
+      test: ["CMD-SHELL","pg_isready -U ${POSTGRES_USER:-factorypulse} -d ${POSTGRES_DB:-factorypulse}"]
       interval: 10s
       timeout: 5s
       retries: 5
     restart: unless-stopped
-
   spark-master:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
-    container_name: factorypulse-spark-master
     hostname: spark-master
-    user: "0:0"
-    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
-    environment:
-      SPARK_MASTER_HOST: spark-master
-      SPARK_MASTER_PORT: 7077
-      SPARK_MASTER_WEBUI_PORT: 8080
-    ports:
-      - "${SPARK_MASTER_PORT:-7077}:7077"
-      - "${SPARK_MASTER_UI_PORT:-8080}:8080"
-    volumes:
-      - ./stream_processing:/opt/factorypulse/stream_processing
-      - ./batch:/opt/factorypulse/batch
-      - ./ml_models:/opt/factorypulse/ml_models
-      - ./data:/opt/factorypulse/data
-    networks:
-      - factorypulse
+    command: ["/opt/spark/bin/spark-class","org.apache.spark.deploy.master.Master"]
+    environment: {SPARK_MASTER_HOST: spark-master, SPARK_MASTER_PORT: 7077, SPARK_MASTER_WEBUI_PORT: 8080}
+    ports: ["${SPARK_MASTER_PORT:-7077}:7077","${SPARK_MASTER_UI_PORT:-8080}:8080"]
+    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./batch:/opt/factorypulse/batch","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data"]
+    networks: [factorypulse]
     restart: unless-stopped
-
   spark-worker:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
-    container_name: factorypulse-spark-worker
-    user: "0:0"
-    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
-    depends_on:
-      - spark-master
-    environment:
-      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
-      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
-      SPARK_WORKER_WEBUI_PORT: 8081
-    ports:
-      - "${SPARK_WORKER_UI_PORT:-8081}:8081"
-    volumes:
-      - ./stream_processing:/opt/factorypulse/stream_processing
-      - ./batch:/opt/factorypulse/batch
-      - ./ml_models:/opt/factorypulse/ml_models
-      - ./data:/opt/factorypulse/data
-    networks:
-      - factorypulse
+    command: ["/opt/spark/bin/spark-class","org.apache.spark.deploy.worker.Worker","spark://spark-master:7077"]
+    depends_on: [spark-master]
+    environment: {SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}, SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}, SPARK_WORKER_WEBUI_PORT: 8081}
+    ports: ["${SPARK_WORKER_UI_PORT:-8081}:8081"]
+    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./batch:/opt/factorypulse/batch","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data"]
+    networks: [factorypulse]
     restart: unless-stopped
-
+  producer-machine:
+    build: {context: ., dockerfile: docker/producer.Dockerfile}
+    command: ["python","-m","kafka.producers.simulator_producer"]
+    environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092}
+    depends_on: {kafka-init: {condition: service_completed_successfully}}
+    networks: [factorypulse]
+    restart: unless-stopped
+  producer-production:
+    build: {context: ., dockerfile: docker/producer.Dockerfile}
+    command: ["python","-m","kafka.producers.production_producer"]
+    environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092}
+    depends_on: {kafka-init: {condition: service_completed_successfully}}
+    networks: [factorypulse]
+    restart: unless-stopped
+  streaming:
+    image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
+    command: ["/bin/bash","-lc","/opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
+    environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092, REDIS_HOST: redis, FACTORYPULSE_DATA: /opt/factorypulse/data, CHECKPOINT_BASE_PATH: /opt/factorypulse/data/checkpoints}
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      spark-master: {condition: service_started}
+      redis: {condition: service_healthy}
+    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./data:/opt/factorypulse/data"]
+    networks: [factorypulse]
+    restart: unless-stopped
+  backend:
+    build: {context: ./backend, dockerfile: Dockerfile}
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-factorypulse}:${POSTGRES_PASSWORD:-factorypulse_local_only}@postgres:5432/${POSTGRES_DB:-factorypulse}
+      REDIS_URL: redis://redis:6379/0
+      CORS_ORIGINS: http://localhost:5173
+    ports: ["${API_PORT:-8000}:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    networks: [factorypulse]
+    restart: unless-stopped
+  frontend:
+    build: {context: ./frontend, dockerfile: Dockerfile}
+    environment: {VITE_API_BASE_URL: http://localhost:${API_PORT:-8000}/api/v1}
+    ports: ["${FRONTEND_PORT:-5173}:5173"]
+    depends_on: [backend]
+    networks: [factorypulse]
+    restart: unless-stopped
 networks:
   factorypulse:
     name: factorypulse-network
     driver: bridge
-
 volumes:
   kafka_data:
   redis_data:
