@@ -1,7 +1,7 @@
 """Spark Structured Streaming: validate, deduplicate, watermark, persist and publish live state."""
 import json, os
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, from_json, to_timestamp, current_timestamp, window, count, lit, to_json, struct
+from pyspark.sql.functions import col, from_json, to_timestamp, current_timestamp, window, count, lit, to_json, struct, coalesce
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
 
 KAFKA=os.getenv("KAFKA_BOOTSTRAP_SERVERS","kafka:9092")
@@ -78,7 +78,7 @@ def main():
     spark=SparkSession.builder.appName("FactoryPulseUnifiedStreaming").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     telemetry_all=source(spark,"machine-telemetry",telemetry_schema).withWatermark("event_time","5 minutes").dropDuplicatesWithinWatermark(["event_id"])
-    telemetry_valid=(col("temperature_c").between(-20,200)&col("vibration_mm_s").between(0,50)&col("rpm").between(0,5000)&col("current_a").between(0,100)&col("pressure_bar").between(0,50))
+    telemetry_valid=coalesce(col("temperature_c").between(-20,200)&col("vibration_mm_s").between(0,50)&col("rpm").between(0,5000)&col("current_a").between(0,100)&col("pressure_bar").between(0,50)&col("health").between(0,100)&col("status").isNotNull(),lit(False))
     telemetry_invalid=telemetry_all.filter(~telemetry_valid)
     telemetry=telemetry_all.filter(telemetry_valid)
     production_all=source(spark,"production-events",production_schema).withWatermark("event_time","5 minutes").dropDuplicatesWithinWatermark(["event_id"])
