@@ -92,18 +92,28 @@ services:
   streaming:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
     user: "0:0"
-    command: ["/bin/bash","-lc","pip install --no-cache-dir redis==5.2.1 psycopg2-binary==2.9.10 && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
-    environment:\n      KAFKA_BOOTSTRAP_SERVERS: kafka:9092\n      REDIS_HOST: redis\n      FACTORYPULSE_DATA: /opt/factorypulse/data\n      CHECKPOINT_BASE_PATH: /opt/factorypulse/data/checkpoints\n      POSTGRES_HOST: postgres\n      POSTGRES_DB: ${POSTGRES_DB:-factorypulse}\n      POSTGRES_USER: ${POSTGRES_USER:-factorypulse}\n      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factorypulse_local_only}
+    command: ["/bin/bash","-lc","pip install --no-cache-dir -r /opt/factorypulse/stream_processing/requirements.txt && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_HOST: redis
+      FACTORYPULSE_DATA: /opt/factorypulse/data
+      CHECKPOINT_BASE_PATH: /opt/factorypulse/data/checkpoints
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-factorypulse}
+      POSTGRES_USER: ${POSTGRES_USER:-factorypulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factorypulse_local_only}
     depends_on:
       kafka-init: {condition: service_completed_successfully}
       spark-master: {condition: service_started}
       redis: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      backend: {condition: service_healthy}
     volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./data:/opt/factorypulse/data"]
     networks: [factorypulse]
     restart: unless-stopped
   airflow:
-    image: apache/airflow:2.10.5-python3.11
-    command: ["bash","-lc","pip install --no-cache-dir pyspark==3.5.6 && airflow standalone"]
+    build: {context: ., dockerfile: airflow/Dockerfile}
+    command: ["airflow", "standalone"]
     environment:
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
