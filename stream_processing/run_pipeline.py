@@ -62,6 +62,12 @@ def persist_batch(df,batch_id,kind):
     client=redis.Redis(host=REDIS_HOST,port=REDIS_PORT,decode_responses=True)
     try:
         for item in rows:
+            # Avoid double-counting production/alerts when Spark retries a batch.
+            event_id = item.get("event_id")
+            if event_id and not client.set(
+                f"factorypulse:processed:{kind}:{event_id}", "1", nx=True, ex=604800
+            ):
+                continue
             payload={k:(v.isoformat() if hasattr(v,"isoformat") else v) for k,v in item.items()}
             client.set(f"factorypulse:{kind}:latest:{item.get('machine_id','unknown')}",json.dumps(payload),ex=86400)
             client.publish("factorypulse:live",json.dumps({"type":kind,"data":payload}))
