@@ -1,10 +1,7 @@
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from app.models import Telemetry
-from app.models import Machine
 
 
 async def list_live_metrics(
@@ -15,15 +12,33 @@ async def list_live_metrics(
     start_time: datetime | None,
     end_time: datetime | None,
     limit: int,
-) -> list[Telemetry]:
-    statement = select(Telemetry).order_by(Telemetry.event_time.desc())
-    if machine_id is not None:
-        statement = statement.where(Telemetry.machine_id == machine_id)
-    if plant_id is not None:
-        statement = statement.join(Machine).where(Machine.plant_id == plant_id)
-    if start_time is not None:
-        statement = statement.where(Telemetry.event_time >= start_time)
-    if end_time is not None:
-        statement = statement.where(Telemetry.event_time <= end_time)
-    result = await session.scalars(statement.limit(limit))
-    return list(result)
+) -> list[dict]:
+    """Read the idempotent event table populated by Spark Structured Streaming."""
+    statement = text(
+        """
+        SELECT event_id, machine_id, event_time,
+               temperature_c AS temperature,
+               vibration_mm_s AS vibration,
+               pressure_bar AS pressure,
+               rpm,
+               NULL::double precision AS power_consumption
+        FROM factorypulse_telemetry_events
+        WHERE (:machine_id IS NULL OR machine_id = :machine_id)
+          AND (:plant_id IS NULL OR plant_id = :plant_id)
+          AND (:start_time IS NULL OR event_time >= :start_time)
+          AND (:end_time IS NULL OR event_time <= :end_time)
+        ORDER BY event_time DESC
+        LIMIT :limit
+        """
+    )
+    result = await session.execute(
+        statement,
+        {
+            "machine_id": machine_id,
+            "plant_id": plant_id,
+            "start_time": start_time,
+            "end_time": end_time,
+            "limit": limit,
+        },
+    )
+    return [dict(row) for row in result.mappings().all()]
