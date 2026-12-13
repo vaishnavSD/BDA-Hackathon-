@@ -1,7 +1,7 @@
 """Spark Structured Streaming: validate, deduplicate, watermark, persist and publish live state."""
 import json, os
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, from_json, to_timestamp, current_timestamp, window, count
+from pyspark.sql.functions import col, from_json, to_timestamp, current_timestamp, window, count, lit, to_json, struct
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
 
 KAFKA=os.getenv("KAFKA_BOOTSTRAP_SERVERS","kafka:9092")
@@ -9,6 +9,7 @@ DATA=os.getenv("FACTORYPULSE_DATA","/opt/factorypulse/data")
 CHECKPOINT=os.getenv("CHECKPOINT_BASE_PATH",DATA+"/checkpoints")
 REDIS_HOST=os.getenv("REDIS_HOST","redis")
 REDIS_PORT=int(os.getenv("REDIS_PORT","6379"))
+DLQ_TOPIC=os.getenv("KAFKA_DLQ_TOPIC","machine-dlq")
 telemetry_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("temperature_c",DoubleType()),StructField("vibration_mm_s",DoubleType()),StructField("rpm",IntegerType()),StructField("current_a",DoubleType()),StructField("pressure_bar",DoubleType()),StructField("health",DoubleType()),StructField("status",StringType())])
 production_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("event",StringType()),StructField("quantity",IntegerType()),StructField("operator_id",StringType())])
 
@@ -18,14 +19,49 @@ def source(spark,topic,schema):
     ts=col("event_time") if "event_time" in parsed.columns else col("timestamp")
     return parsed.withColumn("event_time",to_timestamp(ts)).withColumn("ingested_at",current_timestamp()).filter(col("event_id").isNotNull() & col("machine_id").isNotNull() & col("plant_id").isNotNull() & col("event_time").isNotNull())
 
+def publish_dlq(df, checkpoint_suffix):
+    if df.rdd.isEmpty():
+        return
+    payload = df.withColumn("dlq_reason", lit("Machine reference not found in PostgreSQL registry"))
+    (payload.selectExpr("CAST(machine_id AS STRING) AS key", "to_json(struct(*)) AS value")
+        .write.format("kafka")
+        .option("kafka.bootstrap.servers", KAFKA)
+        .option("topic", DLQ_TOPIC)
+        .save())
+
+
 def persist_batch(df,batch_id,kind):
-    if df.rdd.isEmpty(): return
-    df.write.mode("append").partitionBy("plant_id").parquet(f"{DATA}/bronze/{kind}")
+    if df.rdd.isEmpty():
+        return
+    # PostgreSQL is the authoritative machine/plant registry. Events with
+    # unknown machine IDs are retained in a DLQ instead of contaminating state.
+    from postgres_sink import load_machine_reference, ensure_telemetry_table, upsert_telemetry
+    reference = load_machine_reference()
+    if not reference:
+        raise RuntimeError("PostgreSQL machine registry is empty; run backend migrations and seed first.")
+    reference_df = df.sparkSession.createDataFrame(
+        [(machine_id, plant_id) for machine_id, plant_id in reference.items()],
+        ["machine_id", "reference_plant_id"],
+    )
+    enriched = df.join(reference_df, "machine_id", "left")
+    unknown = enriched.filter(col("reference_plant_id").isNull())
+    if not unknown.rdd.isEmpty():
+        publish_dlq(unknown, f"{kind}-{batch_id}")
+        unknown.write.mode("append").parquet(f"{DATA}/dlq/{kind}")
+    valid = (enriched.filter(col("reference_plant_id").isNotNull())
+             .withColumn("plant_id", col("reference_plant_id"))
+             .drop("reference_plant_id"))
+    if valid.rdd.isEmpty():
+        return
+    valid.write.mode("append").partitionBy("plant_id").parquet(f"{DATA}/bronze/{kind}")
+    rows = [row.asDict(recursive=True) for row in valid.toLocalIterator()]
+    if kind == "telemetry":
+        ensure_telemetry_table()
+        upsert_telemetry(rows)
     import redis
     client=redis.Redis(host=REDIS_HOST,port=REDIS_PORT,decode_responses=True)
     try:
-        for row in df.toLocalIterator():
-            item=row.asDict(recursive=True)
+        for item in rows:
             payload={k:(v.isoformat() if hasattr(v,"isoformat") else v) for k,v in item.items()}
             client.set(f"factorypulse:{kind}:latest:{item.get('machine_id','unknown')}",json.dumps(payload),ex=86400)
             client.publish("factorypulse:live",json.dumps({"type":kind,"data":payload}))
