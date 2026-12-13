@@ -32,7 +32,10 @@ This document distinguishes code present in the repository from runtime acceptan
 
 ## CI evidence
 
-The earlier workflow run for commit `8e041acf` passed all configured steps, including five backend tests and `docker compose config -q`. That run predates the latest PostgreSQL sink, DLQ, Airflow image and new streaming tests. A new green CI run is required for the latest branch head.
+- Workflow run for commit `8e041acf` passed all configured steps, including five backend tests and `docker compose config -q`. This predates the latest integration changes.
+- A later PR run for commit `3a3b834` compiled successfully but failed one backend telemetry test: the repository had been switched to the new Spark serving table, while the test database still used the legacy ORM table.
+- The repository now falls back to the ORM-managed telemetry table when the Spark serving table is absent. The later commit containing this compatibility fix has not yet produced a confirmed green CI run.
+- Therefore CI is not currently certified green for the latest branch head.
 
 ## Local verification sequence
 
