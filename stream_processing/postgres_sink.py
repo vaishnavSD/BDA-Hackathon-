@@ -7,6 +7,7 @@ evolve without silently changing the application's migration history.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Iterable
 
@@ -25,9 +26,20 @@ def connection():
     )
 
 
+@contextmanager
+def cursor():
+    conn = connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                yield cur
+    finally:
+        conn.close()
+
+
 def ensure_telemetry_table() -> None:
     """Create the streaming serving table and index if they do not exist."""
-    with connection() as conn, conn.cursor() as cur:
+    with cursor() as cur:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS factorypulse_telemetry_events (
@@ -56,7 +68,7 @@ def ensure_telemetry_table() -> None:
 
 def load_machine_reference() -> dict[str, str]:
     """Read the authoritative machine-to-plant mapping from PostgreSQL."""
-    with connection() as conn, conn.cursor() as cur:
+    with cursor() as cur:
         cur.execute("SELECT machine_id, plant_id FROM machines")
         return {machine_id: plant_id for machine_id, plant_id in cur.fetchall()}
 
@@ -79,7 +91,7 @@ def upsert_telemetry(rows: Iterable[dict]) -> int:
     if not values:
         return 0
 
-    with connection() as conn, conn.cursor() as cur:
+    with cursor() as cur:
         execute_batch(
             cur,
             """
