@@ -53,7 +53,7 @@ def persist_batch(df,batch_id,kind):
              .drop("reference_plant_id"))
     if valid.rdd.isEmpty():
         return
-    valid.write.mode("append").partitionBy("plant_id").parquet(f"{DATA}/bronze/{kind}")
+    valid.write.mode("overwrite").partitionBy("plant_id").parquet(f"{DATA}/bronze/{kind}/batch_id={batch_id}")
     rows = [row.asDict(recursive=True) for row in valid.toLocalIterator()]
     if kind == "telemetry":
         ensure_telemetry_table()
