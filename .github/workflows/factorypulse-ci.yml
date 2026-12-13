@@ -25,3 +25,5 @@ jobs:
         run: pytest -q tests
       - name: Validate Docker Compose
         run: docker compose config -q
+      - name: Build application images
+        run: docker compose build --parallel 1
