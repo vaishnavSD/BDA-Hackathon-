@@ -49,22 +49,22 @@ Real-time inference uses a deployed model/artifact from the model workflow.
 
 | # | Workstream | Acceptance criteria | Status |
 |---|---|---|---|
-| 1 | Event simulator | Generate both machine and production event streams at a configurable target rate; include realistic noise, late events and duplicates. | Waiting for mentor |
-| 2 | Kafka ingestion | Publish both event streams to durable Kafka topics; each topic has at least 3 partitions. | To do |
-| 3 | Stream ETL | Parse and validate events, deduplicate, enrich with reference data, compute windowed aggregates, and handle late events with event-time watermarks. | To do |
-| 4 | Batch ETL (Bronze/Silver/Gold) | Scheduled batch pipeline, data-quality checks, repeatable outputs and documented schemas. | To do |
-| 5 | Hot + cold storage | Redis serves live state with low-latency reads; Parquet data lake stores history. PostgreSQL serves curated/query-ready data where required. | To do |
-| 6 | AI: real-time + batch | Real-time model inference in the pipeline with p95 latency below 500 ms; batch-trained model or analysis is evaluated and versioned (for example, MLflow). | To do |
-| 7 | Two live frontend views | End-user application view and operations dashboard; both receive pushed updates through WebSocket or SSE without manual refresh. | To do |
+| 1 | Event simulator | Generate both machine and production event streams at a configurable target rate; include realistic noise, late events and duplicates. | Code present; runtime rate/late/duplicate proof pending |
+| 2 | Kafka ingestion | Publish both event streams to durable Kafka topics; each topic has at least 3 partitions. | Producers and topic bootstrap present; runtime verification pending |
+| 3 | Stream ETL | Parse and validate events, deduplicate, enrich with reference data, compute windowed aggregates, and handle late events with event-time watermarks. | Partial: validation, deduplication, watermarks, registry enrichment and selected DLQ paths implemented; malformed JSON DLQ pending |
+| 4 | Batch ETL (Bronze/Silver/Gold) | Scheduled batch pipeline, data-quality checks, repeatable outputs and documented schemas. | Scripts/DAG/quality gate present; CSV and runtime execution pending; streaming history not integrated |
+| 5 | Hot + cold storage | Redis serves live state with low-latency reads; Parquet data lake stores history. PostgreSQL serves curated/query-ready data where required. | Partial: Redis, Bronze Parquet and idempotent PostgreSQL telemetry sink coded; Gold warehouse loading and runtime proof pending |
+| 6 | AI: real-time + batch | Real-time model inference in the pipeline with p95 latency below 500 ms; batch-trained model or analysis is evaluated and versioned (for example, MLflow). | Not complete: synthetic training scaffold only; real-data evaluation, inference and MLflow pending |
+| 7 | Two live frontend views | End-user application view and operations dashboard; both receive pushed updates through WebSocket or SSE without manual refresh. | Partial: operations dashboard foundation; end-user view and live runtime proof pending |
 
 ## Checkpoints and final gate
 
 | Gate | Required proof | Status |
 |---|---|---|
-| Checkpoint 1 — architecture + Kafka events | Architecture diagram frozen; simulator publishes events into Kafka topics. | To do |
-| Checkpoint 2 — hot store | Events flow end-to-end into the hot store; offline model scoring is demonstrated. | To do |
-| Checkpoint 3 — 1,000 events/s | Full pipeline runs end-to-end at 1,000 events per second. | To do |
-| Final — 5,000 events/s + recovery | Sustain 5,000 events/s for 10 minutes; end-to-end p95 < 3 seconds; AI p95 < 500 ms; recover from a killed broker or worker without data loss. | To do |
+| Checkpoint 1 — architecture + Kafka events | Architecture diagram frozen; simulator publishes events into Kafka topics. | Code present; runtime evidence pending |
+| Checkpoint 2 — hot store | Events flow end-to-end into the hot store; offline model scoring is demonstrated. | Code path present; local end-to-end evidence pending; model scoring pending |
+| Checkpoint 3 — 1,000 events/s | Full pipeline runs end-to-end at 1,000 events per second. | Not tested |
+| Final — 5,000 events/s + recovery | Sustain 5,000 events/s for 10 minutes; end-to-end p95 < 3 seconds; AI p95 < 500 ms; recover from a killed broker or worker without data loss. | Not tested |
 
 ## Proof/evidence to collect
 
