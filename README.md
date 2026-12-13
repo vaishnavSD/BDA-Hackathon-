@@ -207,15 +207,18 @@ When code runs inside Docker Compose, use service names:
 - Spark master: `spark://spark-master:7077`
 
 ### Development workflow
-1. Start Docker services using the commands above.
-2. Build the simulator and publish sample events to Kafka.
-3. Implement Kafka topic configuration and validate messages.
-4. Run Spark streaming and batch jobs against the local services.
-5. Add ML model training and inference code.
-6. Build and run the FastAPI backend and React frontend.
-7. Test the complete event-to-dashboard flow.
+The current Compose stack starts Kafka, Redis, PostgreSQL, Spark master/worker, both simulator producers, the Spark streaming job, Airflow, FastAPI and React.
 
-The simulator, backend and frontend are not containerized yet because their application entry points and dependency manifests are still to be created. Their Dockerfiles and Compose services should be added alongside those implementations.
+1. Copy `.env.example` to `.env` (PowerShell: `Copy-Item .env.example .env`).
+2. Validate and start the stack: `docker compose config -q` then `docker compose up --build -d`.
+3. Check service state: `docker compose ps`.
+4. Inspect event ingestion and processing: `docker compose logs -f producer-machine producer-production streaming`.
+5. Open the dashboard at `http://localhost:5173`, API docs at `http://localhost:8000/docs`, Airflow at `http://localhost:8082` and Spark UI at `http://localhost:8080`.
+6. Confirm actual data in Redis, PostgreSQL and Parquet before treating the pipeline as accepted.
+
+The Spark streaming process validates event ranges, applies event-time watermarks and event-ID deduplication, enriches events against the PostgreSQL machine registry, writes unknown machine references and invalid telemetry/production values to the Kafka DLQ, stores Bronze Parquet and Redis live state, and persists telemetry events idempotently into the PostgreSQL `factorypulse_telemetry_events` table. The FastAPI live-metrics endpoint reads this table and falls back to Redis if the PostgreSQL query is unavailable.
+
+The batch DAG currently runs the AI4I 2020 CSV through Bronze, Silver, a Silver quality gate and Gold. The CSV must be placed at `batch/data/raw/ai4i2020.csv` before the DAG can succeed.
 
 ## Getting the project on your local machine (collaborators)
 
@@ -369,4 +372,4 @@ AWS resources, networking, IAM permissions, deployment scripts and cost controls
 
 ## Current status
 
-This repository currently contains the initial project folders and this structure guide. Implementation files, Docker Compose configuration, environment examples, tests and deployment scripts will be added incrementally by the team.
+The repository contains a local Docker Compose application stack, simulator producers, Kafka topic bootstrap, Spark streaming and batch ETL code, Redis live state, PostgreSQL-backed API, Airflow DAG and React dashboard. This is still an integration-stage project: the full stack has not yet been validated on a developer machine, the AI4I CSV is not committed, the ML model is not yet connected to live inference, and the two distinct user/operations views plus performance/recovery acceptance tests remain pending. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for the current gap list and verification status.
