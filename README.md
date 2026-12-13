@@ -141,18 +141,23 @@ Example machine event:
 
 ```json
 {
+  "schema_version": "1.0",
   "event_id": "EVT-000001",
-  "machine_id": "M101",
   "event_time": "2026-12-12T10:30:00Z",
-  "temperature": 85.5,
-  "vibration": 7.2,
-  "pressure": 4.5,
+  "timestamp": "2026-12-12T10:30:00Z",
+  "machine_id": "M101",
+  "plant_id": "P01",
+  "temperature_c": 85.5,
+  "vibration_mm_s": 7.2,
   "rpm": 1500,
-  "power_consumption": 12.5
+  "current_a": 10.5,
+  "pressure_bar": 4.5,
+  "health": 91.0,
+  "status": "RUNNING"
 }
 ```
 
-Treat this as an initial contract; changes must be coordinated between simulator, Kafka, Spark, ML and backend contributors.
+The machine telemetry producer and Spark parser use these field names. Production events use `event_id`, `event_time`, `machine_id`, `plant_id`, `event`, `quantity` and `operator_id`. The current simulator does not provide a power-consumption measurement; do not infer it from current_a.
 
 ## Local development with Docker
 
