@@ -15,7 +15,7 @@ This document distinguishes code present in the repository from runtime acceptan
 - Valid events are written to Bronze Parquet using a batch-specific output path, Redis live state/pub-sub and production counters. Telemetry is also inserted idempotently into PostgreSQL table `factorypulse_telemetry_events` using `event_id` as the primary key.
 - FastAPI reads the streaming telemetry table for live metrics and retains Redis fallback behaviour. The WebSocket relays Redis Pub/Sub events.
 - The Airflow DAG defines hourly Bronze → Silver → Silver quality gate → Gold processing. An Airflow Dockerfile installs Java and the same PySpark version used by the Spark cluster.
-- Backend tests and streaming contract tests are included in CI. Docker Compose configuration validation is included in CI.
+- Backend tests and streaming contract tests are included in CI. Docker Compose configuration validation and sequential application-image builds are included in CI.
 
 ## Still incomplete
 
@@ -34,7 +34,7 @@ This document distinguishes code present in the repository from runtime acceptan
 
 - Workflow run for commit `8e041acf` passed all configured steps, including five backend tests and `docker compose config -q`. This predates the latest integration changes.
 - A later PR run for commit `3a3b834` compiled successfully but failed one backend telemetry test: the repository had been switched to the new Spark serving table, while the test database still used the legacy ORM table.
-- The repository now falls back to the ORM-managed telemetry table when the Spark serving table is absent. The later commit containing this compatibility fix has not yet produced a confirmed green CI run.
+- The repository now falls back to the ORM-managed telemetry table when the Spark serving table is absent. The latest workflow has not yet produced a confirmed green run for this compatibility fix, the new streaming tests and Docker image builds.
 - Therefore CI is not currently certified green for the latest branch head.
 
 ## Local verification sequence
