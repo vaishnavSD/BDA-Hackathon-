@@ -73,8 +73,8 @@ def load_machine_reference() -> dict[str, str]:
         return {machine_id: plant_id for machine_id, plant_id in cur.fetchall()}
 
 
-def upsert_telemetry(rows: Iterable[dict]) -> int:
-    """Idempotently persist one Spark micro-batch by stable event_id."""
+def telemetry_values(rows: Iterable[dict]) -> list[tuple]:
+    """Normalize Spark rows into the stable PostgreSQL insert contract."""
     values = []
     for row in rows:
         event_time = row.get("event_time")
@@ -88,6 +88,12 @@ def upsert_telemetry(rows: Iterable[dict]) -> int:
                 row.get("status"),
             )
         )
+    return values
+
+
+def upsert_telemetry(rows: Iterable[dict]) -> int:
+    """Idempotently persist one Spark micro-batch by stable event_id."""
+    values = telemetry_values(rows)
     if not values:
         return 0
 
