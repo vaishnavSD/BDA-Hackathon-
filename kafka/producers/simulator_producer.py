@@ -99,6 +99,8 @@ def publish_message(producer, message):
 
         data["event_id"] = str(uuid.uuid4())
         data["event_time"] = data.get("timestamp")
+        if message_type == "machine_event":
+            data["quantity"] = 1 if data.get("event") == "PRODUCTION" else 0
 
         machine_id = data.get("machine_id", "UNKNOWN")
 
