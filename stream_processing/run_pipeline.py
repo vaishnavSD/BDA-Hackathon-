@@ -30,6 +30,23 @@ def publish_dlq(df, checkpoint_suffix):
         .save())
 
 
+
+def publish_invalid_batch(df, batch_id, kind):
+    """Send invalid records to Kafka DLQ and count them as consumed/DQ failures."""
+    count = df.count()
+    if count == 0:
+        return
+    (df.selectExpr("CAST(machine_id AS STRING) AS key", "to_json(struct(*)) AS value")
+       .write.format("kafka").option("kafka.bootstrap.servers", KAFKA)
+       .option("topic", DLQ_TOPIC).save())
+    import redis
+    client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    try:
+        client.incrby("factorypulse:metrics:processed_total", count)
+        client.incrby("factorypulse:metrics:dq_checks_total", count)
+    finally:
+        client.close()
+
 def persist_batch(df,batch_id,kind):
     if df.rdd.isEmpty():
         return
@@ -45,9 +62,17 @@ def persist_batch(df,batch_id,kind):
     )
     enriched = df.join(reference_df, "machine_id", "left")
     unknown = enriched.filter(col("reference_plant_id").isNull())
-    if not unknown.rdd.isEmpty():
+    unknown_count = unknown.count()
+    if unknown_count:
         publish_dlq(unknown, f"{kind}-{batch_id}")
         unknown.write.mode("append").parquet(f"{DATA}/dlq/{kind}")
+        import redis
+        metrics_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+        try:
+            metrics_client.incrby("factorypulse:metrics:processed_total", unknown_count)
+            metrics_client.incrby("factorypulse:metrics:dq_checks_total", unknown_count)
+        finally:
+            metrics_client.close()
     valid = (enriched.filter(col("reference_plant_id").isNotNull())
              .withColumn("plant_id", col("reference_plant_id"))
              .drop("reference_plant_id"))
@@ -71,6 +96,10 @@ def persist_batch(df,batch_id,kind):
             payload={k:(v.isoformat() if hasattr(v,"isoformat") else v) for k,v in item.items()}
             client.set(f"factorypulse:{kind}:latest:{item.get('machine_id','unknown')}",json.dumps(payload),ex=86400)
             client.publish("factorypulse:live",json.dumps({"type":kind,"data":payload}))
+            # Counters are incremented only after the event-ID dedupe gate,
+            # so Spark batch retries do not inflate grader throughput.
+            client.incr("factorypulse:metrics:processed_total")
+            client.incrby("factorypulse:metrics:hot_writes_total", 2)
             if kind=="telemetry" and ((item.get("health") is not None and item["health"] < 50) or item.get("status")=="FAULT"):
                 alert={"event_id":item["event_id"],"machine_id":item["machine_id"],"plant_id":item["plant_id"],"event_time":payload["event_time"],"severity":"CRITICAL","message":"Machine health threshold or fault state detected."}
                 client.lpush("factorypulse:alerts",json.dumps(alert)); client.ltrim("factorypulse:alerts",0,499)
@@ -90,11 +119,11 @@ def main():
     production_all=source(spark,"production-events",production_schema).withWatermark("event_time","5 minutes").dropDuplicatesWithinWatermark(["event_id"])
     production_invalid=production_all.filter(col("quantity").isNull() | (col("quantity") < 0))
     production=production_all.filter(col("quantity").isNotNull() & (col("quantity") >= 0))
-    telemetry_dlq_q=(telemetry_invalid.selectExpr("CAST(machine_id AS STRING) AS key","to_json(struct(*)) AS value")
-        .writeStream.format("kafka").option("kafka.bootstrap.servers",KAFKA).option("topic",DLQ_TOPIC)
+    telemetry_dlq_q=(telemetry_invalid.writeStream
+        .foreachBatch(lambda d,b: publish_invalid_batch(d,b,"telemetry"))
         .option("checkpointLocation",CHECKPOINT+"/telemetry_dlq").start())
-    production_dlq_q=(production_invalid.selectExpr("CAST(machine_id AS STRING) AS key","to_json(struct(*)) AS value")
-        .writeStream.format("kafka").option("kafka.bootstrap.servers",KAFKA).option("topic",DLQ_TOPIC)
+    production_dlq_q=(production_invalid.writeStream
+        .foreachBatch(lambda d,b: publish_invalid_batch(d,b,"production"))
         .option("checkpointLocation",CHECKPOINT+"/production_dlq").start())
     telemetry_q=telemetry.writeStream.foreachBatch(lambda d,b:persist_batch(d,b,"telemetry")).option("checkpointLocation",CHECKPOINT+"/telemetry").trigger(processingTime="2 seconds").start()
     production_q=production.writeStream.foreachBatch(lambda d,b:persist_batch(d,b,"production")).option("checkpointLocation",CHECKPOINT+"/production").trigger(processingTime="2 seconds").start()

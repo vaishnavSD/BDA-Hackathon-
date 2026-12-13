@@ -225,6 +225,26 @@ The Spark streaming process validates event ranges, applies event-time watermark
 
 The batch DAG currently runs the AI4I 2020 CSV through Bronze, Silver, a Silver quality gate and Gold. The CSV must be placed at `batch/data/raw/ai4i2020.csv` before the DAG can succeed.
 
+
+## Hackathon grader beacon (optional)
+
+FactoryPulse includes an optional beacon that reports measured pipeline metrics to the hackathon grader every 10 seconds. It is deliberately outside the critical data path: if the grader endpoint is unavailable, FactoryPulse continues processing and the beacon retries on its next interval.
+
+1. Copy `.env.example` to `.env` if you have not already.
+2. Set `HACKATHON_PUBLIC_API_KEY` to the Supabase publishable key supplied by the organizers.
+3. Set `HACKATHON_BEACON_KEY` to the private beacon key issued for your team. Do not commit this value or share it publicly.
+4. Confirm `HACKATHON_HACK_ID=1` and `HACKATHON_TEAM_ID=12` match your assigned team.
+5. Start the optional service:
+
+```bash
+docker compose --profile grader up --build -d grader-beacon
+docker compose logs -f grader-beacon
+```
+
+Stop only the beacon with `docker compose stop grader-beacon`. The standard `docker compose up -d` does not start it.
+
+The beacon measures Kafka topic offset rates and Spark-processed/Redis-write counters. Metrics for AI inference, WebSocket clients, Gold rows and data-quality checks remain zero until those components expose real counters; the beacon does not invent benchmark values. See [ops/README.md](ops/README.md) for metric definitions.
+
 ## Getting the project on your local machine (collaborators)
 
 Follow these steps if you are a team member joining the project for the first time.
