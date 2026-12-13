@@ -73,12 +73,22 @@ Create a development topic with three partitions:
 docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic machine-telemetry --partitions 3 --replication-factor 1
 ```
 
+## Application endpoints
+
+| Application | URL |
+|---|---|
+| React dashboard | http://localhost:5173 |
+| FastAPI OpenAPI | http://localhost:8000/docs |
+| FastAPI health | http://localhost:8000/health |
+| Airflow | http://localhost:8082 |
+| Spark master UI | http://localhost:8080 |
+
 ## Notes and limitations
 
 - This is a **local development profile**, not a production deployment.
 - Kafka runs as a single KRaft broker with replication factor 1. It is suitable for local integration, not broker-failure or high-availability demonstrations.
 - The Spark setup is a local standalone cluster with one worker. It is for development and functional testing, not a performance benchmark.
-- The Compose file does not yet start the Python simulator, FastAPI backend or React frontend because their runnable entry points and dependency manifests have not been added. Add their Dockerfiles and Compose services when those applications are implemented.
+- Compose also builds and starts both simulator producers, the Spark streaming job, Airflow, FastAPI and the React frontend. The streaming job waits for the backend health check so PostgreSQL migrations and the demo machine registry are ready before reference enrichment begins.
 - Default PostgreSQL credentials are for local development only. Do not reuse them in AWS or production.
 - The `.env` file is ignored by Git. Never commit passwords, tokens, AWS keys or other secrets.
 - If a port is already in use, change its corresponding external port in `.env`.
