@@ -32,14 +32,16 @@ async def read_metrics(settings: Settings) -> tuple[dict[str, int], list[float],
 
     client = Redis.from_url(settings.redis_url, decode_responses=True)
     try:
-        values = await client.mget(
+        snapshot = client.pipeline(transaction=True)
+        snapshot.mget(
             *(f"factorypulse:metrics:{name}" for name in COUNTER_NAMES),
             "factorypulse:metrics:gold_rows",
             "factorypulse:metrics:dq_checks_total",
             "factorypulse:metrics:ws_clients",
         )
-        latencies = await client.lrange(LATENCY_KEYS[0], 0, -1)
-        ai_latencies = await client.lrange(LATENCY_KEYS[1], 0, -1)
+        for key in LATENCY_KEYS:
+            snapshot.lrange(key, 0, -1)
+        values, latencies, ai_latencies = await snapshot.execute()
         counters = {
             name: int(values[index] or 0)
             for index, name in enumerate(COUNTER_NAMES)
@@ -156,9 +158,12 @@ async def run_hack_beacon(settings: Settings) -> None:
                 ai_latencies,
                 settings,
             )
-            await asyncio.to_thread(send_beacon, settings, metrics)
+            # A single snapshot cannot establish a measured rate.
+            has_baseline = previous is not None
             previous = current
             previous_at = now
+            if has_baseline:
+                await asyncio.to_thread(send_beacon, settings, metrics)
         except (OSError, TimeoutError, URLError, RedisError, ValueError):
             logger.exception("Measured hackathon beacon update failed")
         await asyncio.sleep(settings.hack_beacon_interval_seconds)

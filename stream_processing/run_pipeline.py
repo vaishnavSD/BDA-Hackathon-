@@ -20,8 +20,6 @@ from pyspark.sql.functions import (
     to_timestamp,
     trim,
     when,
-    window,
-    count,
 )
 from pyspark.sql.types import (
     DoubleType,
@@ -31,7 +29,8 @@ from pyspark.sql.types import (
     StructField,
     StructType,
 )
-from pyspark.storagelevel import StorageLevel
+
+SERVING_POOL = ThreadPoolExecutor(max_workers=1)
 
 KAFKA = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 DATA = os.getenv("FACTORYPULSE_DATA", "/opt/factorypulse/data")
@@ -222,6 +221,7 @@ def publish_dlq(invalid, kind, batch_id):
 
 
 def _redis_sink(rows, kind, invalid_rows):
+    import orjson
     import redis
 
     script = """
@@ -230,6 +230,8 @@ def _redis_sink(rows, kind, invalid_rows):
     local processed = 0
     local errors = 0
     local scored = 0
+    local alerts = 0
+    local ledgers = {}
     local has_latency = false
     local function present(value)
       return value ~= nil and value ~= cjson.null
@@ -245,7 +247,10 @@ def _redis_sink(rows, kind, invalid_rows):
           and record.event_id == event.load_test_run_id .. '-' .. tostring(idx) then
         local ledger = 'factorypulse:loadtest:' .. event.load_test_run_id .. ':seen'
         fresh = redis.call('SETBIT', ledger, idx, 1) == 0
-        if fresh then redis.call('EXPIRE', ledger, 604800) end
+        if fresh and not ledgers[ledger] then
+          redis.call('EXPIRE', ledger, 604800)
+          ledgers[ledger] = true
+        end
       else
         fresh = redis.call('SET', marker, '1', 'NX', 'EX', 604800)
       end
@@ -284,14 +289,13 @@ def _redis_sink(rows, kind, invalid_rows):
           if present(record.alert) then
             local alert = cjson.encode(record.alert)
             redis.call('LPUSH', 'factorypulse:alerts', alert)
-            redis.call('LTRIM', 'factorypulse:alerts', 0, 499)
+            alerts = alerts + 1
             redis.call('PUBLISH', 'factorypulse:live', cjson.encode({type='alert', data=record.alert}))
           end
           if present(record.prediction) then
             scored = scored + 1
             redis.call('LPUSH', 'factorypulse:metrics:ai_latency_ms', record.ai_latency_ms)
             redis.call('LPUSH', 'factorypulse:predictions', cjson.encode(record.prediction))
-            redis.call('LTRIM', 'factorypulse:predictions', 0, 999)
             redis.call('PUBLISH', 'factorypulse:live', cjson.encode({type='prediction', data=record.prediction}))
           end
           if record.kind == 'production' then
@@ -300,7 +304,11 @@ def _redis_sink(rows, kind, invalid_rows):
         end
       end
     end
+    if alerts > 0 then
+      redis.call('LTRIM', 'factorypulse:alerts', 0, 499)
+    end
     if scored > 0 then
+      redis.call('LTRIM', 'factorypulse:predictions', 0, 999)
       redis.call('INCRBY', 'factorypulse:metrics:ai_scored_total', scored)
       redis.call('LTRIM', 'factorypulse:metrics:ai_latency_ms', 0, 9999)
     end
@@ -315,10 +323,7 @@ def _redis_sink(rows, kind, invalid_rows):
     """
     records = []
     for row in rows:
-        item = _jsonable(row)
-        for key in list(item):
-            if key.startswith("_"):
-                item.pop(key)
+        item = {key: value for key, value in row.items() if not key.startswith("_")}
         event_id = item.get("event_id")
         if not event_id:
             continue
@@ -361,16 +366,55 @@ def _redis_sink(rows, kind, invalid_rows):
     )
     try:
         run_script = client.register_script(script)
-        for offset in range(0, len(records), 500):
-            run_script(args=[json.dumps(records[offset:offset + 500], separators=(",", ":"))])
+        with client.pipeline(transaction=False) as pipe:
+            for offset in range(0, len(records), 500):
+                run_script(args=[orjson.dumps(records[offset:offset + 500])], client=pipe)
+            pipe.execute()
     finally:
         client.close()
 
 
-def _write_bronze(valid, kind, batch_id):
-    valid.coalesce(PARQUET_WRITE_PARTITIONS).write.mode("overwrite").partitionBy(
-        "plant_id"
-    ).parquet(f"{DATA}/bronze/{kind}/batch_id={_batch_id_label(batch_id)}")
+def _write_table(table, folder, part=0):
+    import pyarrow.parquet as pq
+
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f".part-{part:05d}.tmp"
+    pq.write_table(table, tmp, compression="snappy")
+    tmp.replace(folder / f"part-{part:05d}.snappy.parquet")
+
+
+def _write_batch(rows, schema, kind, batch_id):
+    from collections import Counter
+    from datetime import timedelta
+    from urllib.parse import quote
+    import pyarrow as pa
+
+    # Use Spark types even for entirely null columns. Ignore serving-only fields.
+    ts = pa.timestamp("us", tz="UTC")
+    types = {"string": pa.string(), "timestamp": ts, "int": pa.int32(),
+             "bigint": pa.int64(), "double": pa.float64(), "boolean": pa.bool_()}
+    fields = pa.schema([(k, types[t]) for k, t in schema if k != "plant_id"])
+    batch = f"batch_id={_batch_id_label(batch_id)}"
+    plants = {}
+    for row in rows:
+        plants.setdefault(row["plant_id"], []).append(row)
+    for plant, group in plants.items():
+        folder = Path(DATA) / "bronze" / kind / batch / ("plant_id=" + quote(plant, safe=""))
+        for part in range(min(len(group), PARQUET_WRITE_PARTITIONS)):
+            subset = group[part::PARQUET_WRITE_PARTITIONS]
+            _write_table(pa.Table.from_pylist(subset, schema=fields), folder, part)
+
+    if kind == "production":
+        counts = Counter((r["plant_id"], r["event_time"].replace(second=0, microsecond=0),
+                          r["event"]) for r in rows)
+        fields = pa.schema([("plant_id", pa.string()),
+                            ("window", pa.struct([("start", ts), ("end", ts)])),
+                            ("event", pa.string()), ("event_count", pa.int64())])
+        windows = [{"plant_id": plant, "event": event, "event_count": total,
+                    "window": {"start": start, "end": start + timedelta(minutes=1)}}
+                   for (plant, start, event), total in counts.items()]
+        _write_table(pa.Table.from_pylist(windows, schema=fields),
+                     Path(DATA) / "silver" / "production_windows" / batch)
 
 
 def _score_and_store(rows, batch_id, model):
@@ -461,67 +505,59 @@ def persist_batch(df, batch_id, kind, model=None):
                 col("plant_id")
             ),
         )
-    ).persist(StorageLevel.MEMORY_AND_DISK)
-    invalid = classified.filter(col("_dlq_reason").isNotNull())
+    )
+
     valid = classified.filter(col("_dlq_reason").isNull()).drop(
         "_dlq_reason", "reference_plant_id"
     )
-    try:
-        classification_started = time.perf_counter()
-        # Materialize the stateful batch once. Both paths need Python rows.
-        rows, invalid_rows = [], []
-        for row in classified.collect():
-            item = row.asDict()
-            if item["_dlq_reason"] is not None:
-                invalid_rows.append(item)
-            else:
-                del item["_dlq_reason"], item["reference_plant_id"]
-                rows.append(item)
-        LOG.info(
-            "Classified micro-batch kind=%s batch_id=%s invalid_rows=%s "
-            "elapsed_seconds=%.3f",
-            kind,
-            batch_id,
-            len(invalid_rows),
-            time.perf_counter() - classification_started,
-        )
-        if invalid_rows:
-            publish_dlq(invalid, kind, batch_id)
-
-        if not rows:
-            _redis_sink([], kind, invalid_rows)
-            return
-
-        # Only the calling thread touches Spark. PostgreSQL uses event IDs
-        # for retries. Do not acknowledge the batch until all writes succeed.
-        if kind == "telemetry":
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                serving = pool.submit(_score_and_store, rows, batch_id, model)
-                _write_bronze(valid, kind, batch_id)
-                serving.result()
+    classification_started = time.perf_counter()
+    # Materialize the stateful batch once. Both paths need Python rows.
+    rows, invalid_rows = [], []
+    for row in classified.collect():
+        item = row.asDict()
+        if item["_dlq_reason"] is not None:
+            invalid_rows.append(item)
         else:
-            _write_bronze(valid, kind, batch_id)
-            valid.groupBy(
-                "plant_id", window("event_time", "1 minute"), "event"
-            ).agg(count("*").alias("event_count")).coalesce(
-                PARQUET_WRITE_PARTITIONS
-            ).write.mode("overwrite").parquet(
-                f"{DATA}/silver/production_windows/batch_id={_batch_id_label(batch_id)}"
-            )
-        _redis_sink(rows, kind, invalid_rows)
-        LOG.info("Wrote Redis side effects kind=%s batch_id=%s", kind, batch_id)
+            del item["_dlq_reason"], item["reference_plant_id"]
+            rows.append(item)
+    LOG.info(
+        "Classified micro-batch kind=%s batch_id=%s invalid_rows=%s "
+        "elapsed_seconds=%.3f",
+        kind,
+        batch_id,
+        len(invalid_rows),
+        time.perf_counter() - classification_started,
+    )
+    if invalid_rows:
+        publish_dlq(df.sparkSession.createDataFrame(invalid_rows, classified.schema), kind, batch_id)
 
-        LOG.info(
-            "Completed micro-batch kind=%s batch_id=%s valid_rows=%s invalid_rows=%s "
-            "elapsed_seconds=%.3f",
-            kind,
-            batch_id,
-            len(rows),
-            len(invalid_rows),
-            time.perf_counter() - batch_started,
-        )
-    finally:
-        classified.unpersist()
+    if not rows:
+        _redis_sink([], kind, invalid_rows)
+        return
+
+    # Only the calling thread touches Spark. PostgreSQL uses event IDs
+    # for retries. Do not acknowledge the batch until all writes succeed.
+    if kind == "telemetry":
+        serving = SERVING_POOL.submit(_score_and_store, rows, batch_id, model)
+        try:
+            _write_batch(rows, valid.dtypes, kind, batch_id)
+        finally:
+            serving.result()
+    else:
+        _write_batch(rows, valid.dtypes, kind, batch_id)
+    _redis_sink(rows, kind, invalid_rows)
+    LOG.info("Wrote Redis side effects kind=%s batch_id=%s", kind, batch_id)
+
+    LOG.info(
+        "Completed micro-batch kind=%s batch_id=%s valid_rows=%s invalid_rows=%s "
+        "elapsed_seconds=%.3f",
+        kind,
+        batch_id,
+        len(rows),
+        len(invalid_rows),
+        time.perf_counter() - batch_started,
+    )
+
 
 
 def _load_model():

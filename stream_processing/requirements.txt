@@ -1,3 +1,5 @@
+pyarrow==17.0.0
+orjson==3.10.15
 redis==5.2.1
 scikit-learn==1.5.2
 joblib==1.4.2

@@ -18,9 +18,9 @@ def test_hole_cannot_be_hidden_by_extra_id():
 def test_checkpoint_uses_deltas_and_full_window(eps, expected):
     probe = cp.Probe(1000)
     client = Mock()
-    for second in range(30, 91, 10):
+    for second in range(30, 331, 10):
         client.get.return_value = 500000 + eps * second
-        if second < 90:
+        if second < 330:
             assert probe.window is None
         probe.tick(second, client, "run:processed", 500000 + 1100 * second)
     result = {"pass": True}
@@ -54,3 +54,21 @@ def test_unchanged_worker_is_not_a_restart(monkeypatch):
     monkeypatch.setattr(cp, "docker", Mock())
     with pytest.raises(RuntimeError, match="No change"):
         cp.restart_worker(before)
+
+
+def test_diagnostic_restarts_once_and_preserves_failed_latency_gate(monkeypatch):
+    monkeypatch.setattr(cp, "worker", lambda: ("worker", "before"))
+    restart = Mock(return_value={"verified_utc": "2020"})
+    monkeypatch.setattr(cp, "restart_worker", restart)
+    probe = cp.RecoveryDiagnostic()
+    client = Mock()
+    for second in range(30, 351, 10):
+        client.get.return_value = 1000 * second
+        probe.tick(second, client, "run:processed", 1000 * second)
+    result = {"pass": False, "all_ids_seen": True, "processing_errors": 0,
+              "delivered": 350000, "processed": 350000, "attempted": 350000}
+    probe.finish(result)
+    probe.pool.shutdown()
+    restart.assert_called_once()
+    assert result["recovery_verified"]
+    assert not result["pass"]

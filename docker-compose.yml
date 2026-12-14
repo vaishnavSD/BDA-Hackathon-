@@ -109,18 +109,20 @@ services:
   streaming:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
     user: "0:0"
-    command: ["/bin/bash","-lc","pip install --no-cache-dir -r /opt/factorypulse/stream_processing/requirements.txt -r /opt/factorypulse/stream_processing/requirements-sinks.txt && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.cores.max=${SPARK_MAX_CORES:-4} --executor-cores ${SPARK_EXECUTOR_CORES:-2} --executor-memory ${SPARK_EXECUTOR_MEMORY:-1536m} --conf spark.sql.shuffle.partitions=${SPARK_SHUFFLE_PARTITIONS:-8} --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
+    command: ["/bin/bash","-lc","pip install -r /opt/factorypulse/stream_processing/requirements.txt -r /opt/factorypulse/stream_processing/requirements-sinks.txt && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.cores.max=${SPARK_MAX_CORES:-4} --executor-cores ${SPARK_EXECUTOR_CORES:-2} --executor-memory ${SPARK_EXECUTOR_MEMORY:-1536m} --conf spark.sql.shuffle.partitions=${SPARK_SHUFFLE_PARTITIONS:-8} --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       REDIS_HOST: redis
       FACTORYPULSE_DATA: /opt/factorypulse/data
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
       CHECKPOINT_BASE_PATH: /opt/factorypulse/data/checkpoints
       SPARK_CHECKPOINT_NAMESPACE: ${SPARK_CHECKPOINT_NAMESPACE:-v2}
       MODEL_ARTIFACT_PATH: /opt/factorypulse/ml_models/artifacts/factorypulse_logistic_v1.joblib
       KAFKA_MAX_OFFSETS_PER_TRIGGER: ${KAFKA_MAX_OFFSETS_PER_TRIGGER:-12000}
       KAFKA_STARTING_OFFSETS: ${KAFKA_STARTING_OFFSETS:-earliest}
       PARQUET_WRITE_PARTITIONS: ${PARQUET_WRITE_PARTITIONS:-1}
-      SPARK_TRIGGER_INTERVAL: ${SPARK_TRIGGER_INTERVAL:-2 seconds}
+      SPARK_TRIGGER_INTERVAL: ${SPARK_TRIGGER_INTERVAL:-1 second}
       SPARK_SHUFFLE_PARTITIONS: ${SPARK_SHUFFLE_PARTITIONS:-8}
       POSTGRES_HOST: postgres
       POSTGRES_DB: ${POSTGRES_DB:-factorypulse}
@@ -133,7 +135,7 @@ services:
       redis: {condition: service_healthy}
       postgres: {condition: service_healthy}
       backend: {condition: service_healthy}
-    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints","bronze_data:/opt/factorypulse/data/bronze"]
+    volumes: ["spark_ivy:/root/.ivy2","spark_pip:/root/.cache/pip","./stream_processing:/opt/factorypulse/stream_processing","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints","bronze_data:/opt/factorypulse/data/bronze"]
     networks: [factorypulse]
     restart: unless-stopped
   airflow:
@@ -167,6 +169,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       CORS_ORIGINS: http://localhost:5173
       HACK_BEACON_API_KEY: ${HACK_BEACON_API_KEY:-}
+      HACK_BEACON_TEAM: ${HACK_BEACON_TEAM:-12}
       HACK_BEACON_KEY: ${HACK_BEACON_KEY:-}
       KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-3}
     ports: ["${API_PORT:-8000}:8000"]
@@ -196,6 +199,8 @@ volumes:
   kafka_data:
   redis_data:
   postgres_data:
+  spark_ivy:
+  spark_pip:
   spark_checkpoints:
   bronze_data:
     name: factorypulse_bronze_data

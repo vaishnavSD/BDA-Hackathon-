@@ -7,12 +7,16 @@ evolve without silently changing the application's migration history.
 from __future__ import annotations
 
 import os
+import csv
+import io
+from threading import local
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Iterable
 
 import psycopg2
-from psycopg2.extras import execute_values
+
+_session = local()
 
 
 def connection():
@@ -28,13 +32,29 @@ def connection():
 
 @contextmanager
 def cursor():
-    conn = connection()
+    conn = getattr(_session, "conn", None)
+    if conn is None or conn.closed:
+        _session.conn = conn = connection()
     try:
         with conn:
             with conn.cursor() as cur:
                 yield cur
-    finally:
+    except Exception:
         conn.close()
+        raise
+
+
+def _copy_merge(cur, table, columns, values, conflict):
+    # Static internal SQL identifiers only. Reuse private staging per connection.
+    stage = "stage_" + table
+    cur.execute(f"CREATE TEMP TABLE IF NOT EXISTS {stage} ON COMMIT DELETE ROWS "
+                f"AS SELECT {columns} FROM {table} WITH NO DATA")
+    data = io.StringIO()
+    csv.writer(data).writerows(values)
+    data.seek(0)
+    cur.copy_expert(f"COPY {stage} FROM STDIN WITH (FORMAT csv)", data)
+    cur.execute(f"INSERT INTO {table} ({columns}) SELECT * FROM {stage} "
+                f"ON CONFLICT (event_id) {conflict}")
 
 
 def ensure_telemetry_table() -> None:
@@ -125,18 +145,11 @@ def upsert_telemetry(rows: Iterable[dict]) -> int:
         return 0
 
     with cursor() as cur:
-        execute_values(
-            cur,
-            """
-            INSERT INTO factorypulse_telemetry_events (
+        _copy_merge(cur, "factorypulse_telemetry_events", """
                 event_id, machine_id, plant_id, event_time, temperature_c,
                 vibration_mm_s, rpm, current_a, pressure_bar, health, status
-            ) VALUES %s
-            ON CONFLICT (event_id) DO NOTHING
-            """,
-            values,
-            page_size=500,
-        )
+            """, values, """DO NOTHING
+            """)
     return len(values)
 
 
@@ -146,23 +159,16 @@ def upsert_predictions(rows: Iterable[dict]) -> int:
     if not values:
         return 0
     with cursor() as cur:
-        execute_values(
-            cur,
-            """
-            INSERT INTO factorypulse_machine_predictions (
+        _copy_merge(cur, "factorypulse_machine_predictions", """
                 event_id, machine_id, plant_id, event_time, risk_score,
                 risk_level, recommendation, model_version, inference_ms
-            ) VALUES %s
-            ON CONFLICT (event_id) DO UPDATE SET
+            """, values, """DO UPDATE SET
                 risk_score = EXCLUDED.risk_score,
                 risk_level = EXCLUDED.risk_level,
                 recommendation = EXCLUDED.recommendation,
                 model_version = EXCLUDED.model_version,
                 inference_ms = EXCLUDED.inference_ms
-            """,
-            values,
-            page_size=500,
-        )
+            """)
     return len(values)
 
 

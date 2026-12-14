@@ -260,7 +260,7 @@ docker compose up -d --force-recreate --no-deps streaming
 docker compose logs --tail 50 streaming
 ```
 
-Checkpoint 3 offers 1,100 events/s for 110 seconds. After warm-up it requires at least 1,000 Kafka acknowledgements/s and 1,000 processed events/s over a measured window of at least 60 seconds.
+Checkpoint 3 offers 1,100 events/s for 360 seconds. After warm-up it requires at least 1,000 Kafka acknowledgements/s and 1,000 processed events/s over a measured window of at least 300 seconds.
 
 ```powershell
 $stamp = Get-Date -Format yyyyMMdd-HHmmss
@@ -278,7 +278,18 @@ if ($LASTEXITCODE -ne 0) { throw "Final failed. Inspect the report and streaming
 
 Both modes also check whole-run throughput (at least 95% of offered load), zero delivery and processing errors, exact counts, and sampled p95 below 3,000 ms end to end and 500 ms for inference. Every hundredth index contributes latency samples when available. End-to-end timing runs from generation to the Redis hot write, so synchronize clocks. The per-run Redis bitmap expires after seven days and covers up to ten million indices. It verifies ID coverage at the sink, not broker redundancy. A test pass does not guarantee portal acceptance. Retain the raw reports and worker/streaming logs with UTC timestamps.
 
-When finished, including after a failed run, restore the regular producers and prior trigger configuration. If interrupted during recovery, first check `docker compose ps` and start the worker if needed.
+For a separate fault diagnostic on the isolated test stack, run
+`py tests/load_test.py --recovery-diagnostic --kill-worker --rate 1100 --seconds 120 --processing-timeout 300`.
+This kills and restarts the worker after sink progress. The `recovery_verified` field
+checks post-restart traffic, progress and ID coverage independently of the latency
+gate. This diagnostic cannot qualify the final checkpoint.
+
+To compare per-batch minute windows with production bronze rows for a report,
+run `Get-Content tests/verify_production_windows.py -Raw | docker compose exec -T streaming python3 - RUN_ID`
+in PowerShell, replacing `RUN_ID` with the report's identifier. The verifier reads
+the driver's deterministic Parquet parts and checks counts by plant, minute and event.
+
+When finished, including after a failed run, restore the original producer state and prior trigger configuration. If interrupted during recovery, first check `docker compose ps` and start the worker if needed.
 
 ```powershell
 docker compose start spark-worker producer-machine producer-production

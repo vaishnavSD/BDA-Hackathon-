@@ -43,7 +43,7 @@ def ledger_complete(client, key, expected):
 class Probe:
     def __init__(self, target):
         self.target = target
-        self.duration = 600 if target == 5000 else 60
+        self.duration = 600 if target == 5000 else 300
         self.samples = []
         self.future = None
         self.window = None
@@ -65,7 +65,7 @@ class Probe:
             self.window = {"seconds": span, "target_eps": self.target,
                            "stream_eps": (current["processed"] - first["processed"]) / span,
                            "kafka_eps": (delivered - first["delivered"]) / span}
-            if self.before and min(self.window["stream_eps"], self.window["kafka_eps"]) >= self.target:
+            if self.target == 5000 and self.before and min(self.window["stream_eps"], self.window["kafka_eps"]) >= self.target:
                 self.future = self.pool.submit(restart_worker, self.before)
 
     def finish(self, result):
@@ -87,3 +87,33 @@ class Probe:
             result["recovery_pass"] = recovered
             passed = passed and recovered
         result["pass"] = result["pass"] and passed
+
+
+class RecoveryDiagnostic(Probe):
+    """Exercise recovery separately without awarding either checkpoint."""
+
+    def __init__(self):
+        super().__init__(1000)
+        self.before = worker()
+
+    def tick(self, elapsed, client, key, delivered):
+        super().tick(elapsed, client, key, delivered)
+        if self.future is None and self.samples and self.samples[-1]["processed"] > 0:
+            self.future = self.pool.submit(restart_worker, self.before)
+
+    def finish(self, result):
+        result.update(samples=self.samples, recovery_verified=False)
+        if self.future:
+            try:
+                fault = self.future.result()
+                result["fault"] = fault
+                post = [s for s in self.samples if s["utc"] > fault["verified_utc"]]
+                result["recovery_verified"] = (
+                    len(post) >= 2 and post[-1]["processed"] > post[0]["processed"]
+                    and post[-1]["delivered"] > post[0]["delivered"]
+                    and result["all_ids_seen"] and result["processing_errors"] == 0
+                    and result["delivered"] == result["processed"] == result["attempted"]
+                )
+            except Exception as exc:
+                result["fault_error"] = str(exc)
+        result["pass"] = result["pass"] and result["recovery_verified"]

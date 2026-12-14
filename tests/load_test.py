@@ -19,7 +19,7 @@ if PROJECT_ROOT not in sys.path:
 
 from kafka.config import KAFKA_BOOTSTRAP_SERVERS
 from kafka.metrics import CounterReporter
-from checkpoint_probe import Probe, ledger_complete
+from checkpoint_probe import Probe, RecoveryDiagnostic, ledger_complete
 
 
 def percentile(samples, value):
@@ -271,14 +271,22 @@ def main():
     parser.add_argument("--wait-for-processing", action="store_true")
     parser.add_argument("--processing-timeout", type=int, default=120)
     parser.add_argument("--checkpoint", choices=["3", "final"])
+    parser.add_argument("--recovery-diagnostic", action="store_true",
+                        help="Standalone worker recovery test, requires --kill-worker")
     parser.add_argument("--kill-worker", action="store_true",
                         help="Kill and restart this Compose project's Spark worker after the steady window")
     args = parser.parse_args()
-    if args.kill_worker != (args.checkpoint == "final"):
-        parser.error("--checkpoint final and --kill-worker must be used together")
+    if args.recovery_diagnostic and args.checkpoint:
+        parser.error("Run the recovery diagnostic separately from checkpoints")
+    if args.kill_worker != (args.checkpoint == "final" or args.recovery_diagnostic):
+        parser.error("Pair --kill-worker with --checkpoint final or --recovery-diagnostic")
+    if args.recovery_diagnostic:
+        args.wait_for_processing = True
+        if args.seconds < 90:
+            parser.error("Recovery diagnostics require at least 90 seconds")
     if args.checkpoint:
         final = args.checkpoint == "final"
-        args.rate, args.seconds = (5300, 730) if final else (1100, 110)
+        args.rate, args.seconds = (5300, 730) if final else (1100, 360)
         args.wait_for_processing = True
         args.processing_timeout = 900
     if args.wait_for_processing and args.rate * args.seconds > 10000000:
@@ -295,7 +303,9 @@ def main():
         args.production_ratio,
         args.wait_for_processing,
         args.processing_timeout,
-        Probe(5000 if final else 1000) if args.checkpoint else None,
+        Probe(5000 if final else 1000) if args.checkpoint else (
+            RecoveryDiagnostic() if args.recovery_diagnostic else None
+        ),
     ))
 
 
