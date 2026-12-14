@@ -19,6 +19,7 @@ if PROJECT_ROOT not in sys.path:
 
 from kafka.config import KAFKA_BOOTSTRAP_SERVERS
 from kafka.metrics import CounterReporter
+from checkpoint_probe import Probe, ledger_complete
 
 
 def percentile(samples, value):
@@ -89,6 +90,7 @@ def run_load_test(
     production_ratio,
     wait_for_processing,
     processing_timeout,
+    probe=None,
 ):
     metrics = CounterReporter(redis_url)
     redis_client = redis.Redis.from_url(redis_url, decode_responses=True)
@@ -100,7 +102,7 @@ def run_load_test(
     delivered = 0
     errors = 0
     attempted = 0
-    started = time.perf_counter()
+    next_probe = 30
     target_events = rate * seconds
     producer_batch_size = max(1, min(100, rate // 100))
     interval = 1 / rate
@@ -125,6 +127,7 @@ def run_load_test(
         "message.timeout.ms": 30000,
     })
 
+    started = time.perf_counter()
     try:
         for index in range(target_events):
             if index % producer_batch_size == 0:
@@ -152,6 +155,10 @@ def run_load_test(
             attempted += 1
             if attempted % producer_batch_size == 0 or attempted == target_events:
                 producer.poll(0)
+                if probe and time.perf_counter() - started >= next_probe:
+                    elapsed = time.perf_counter() - started
+                    probe.tick(elapsed, redis_client, processed_key, delivered)
+                    next_probe = elapsed + 1
 
         production_seconds = time.perf_counter() - started
         pending = producer.flush(60)
@@ -216,15 +223,20 @@ def run_load_test(
             "ai_inference_p95_ms": percentile(ai_latencies, 0.95),
             "ai_inference_samples": len(ai_latencies),
         }
+        result["all_ids_seen"] = wait_for_processing and ledger_complete(
+            redis_client, f"{run_prefix}:seen", target_events
+        )
         producer_passed = (
-            result["simulator_eps"] >= rate * 0.95
+            attempted == delivered == target_events
+            and result["simulator_eps"] >= rate * 0.95
             and result["kafka_eps"] >= rate * 0.95
             and errors == 0
             and pending == 0
         )
         pipeline_passed = (
             wait_for_processing
-            and processed + processing_errors >= delivered
+            and processed == delivered
+            and result["all_ids_seen"]
             and processing_errors == 0
             and result["stream_eps"] >= rate * 0.95
             and bool(e2e_latencies)
@@ -235,9 +247,13 @@ def run_load_test(
         result["producer_pass"] = producer_passed
         result["pipeline_pass"] = pipeline_passed
         result["pass"] = producer_passed and pipeline_passed
+        if probe:
+            probe.finish(result)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result["pass"] else 1
     finally:
+        if probe:
+            probe.pool.shutdown(wait=True)
         metrics.close()
         redis_client.close()
 
@@ -254,7 +270,19 @@ def main():
     parser.add_argument("--production-ratio", type=float, default=0.1)
     parser.add_argument("--wait-for-processing", action="store_true")
     parser.add_argument("--processing-timeout", type=int, default=120)
+    parser.add_argument("--checkpoint", choices=["3", "final"])
+    parser.add_argument("--kill-worker", action="store_true",
+                        help="Kill and restart this Compose project's Spark worker after the steady window")
     args = parser.parse_args()
+    if args.kill_worker != (args.checkpoint == "final"):
+        parser.error("--checkpoint final and --kill-worker must be used together")
+    if args.checkpoint:
+        final = args.checkpoint == "final"
+        args.rate, args.seconds = (5300, 730) if final else (1100, 110)
+        args.wait_for_processing = True
+        args.processing_timeout = 900
+    if args.wait_for_processing and args.rate * args.seconds > 10000000:
+        parser.error("Full-pipeline runs support at most 10 million events")
     if args.rate <= 0 or args.seconds <= 0 or args.processing_timeout <= 0:
         parser.error("rate, seconds, and processing-timeout must be positive.")
     if not 0 <= args.production_ratio <= 1:
@@ -267,6 +295,7 @@ def main():
         args.production_ratio,
         args.wait_for_processing,
         args.processing_timeout,
+        Probe(5000 if final else 1000) if args.checkpoint else None,
     ))
 
 

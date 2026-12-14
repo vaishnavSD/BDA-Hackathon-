@@ -4,12 +4,13 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timezone
 from pathlib import Path
 
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import (
-    broadcast,
+    element_at,
     col,
     concat_ws,
     current_timestamp,
@@ -25,6 +26,7 @@ from pyspark.sql.functions import (
 from pyspark.sql.types import (
     DoubleType,
     IntegerType,
+    MapType,
     StringType,
     StructField,
     StructType,
@@ -223,9 +225,11 @@ def _redis_sink(rows, kind, invalid_rows):
     import redis
 
     script = """
+    redis.replicate_commands()
     local records = cjson.decode(ARGV[1])
     local processed = 0
     local errors = 0
+    local scored = 0
     local has_latency = false
     local function present(value)
       return value ~= nil and value ~= cjson.null
@@ -233,7 +237,19 @@ def _redis_sink(rows, kind, invalid_rows):
     for _, record in ipairs(records) do
       local event = record.event
       local marker = 'factorypulse:processed:' .. record.kind .. ':' .. record.event_id
-      if redis.call('SET', marker, '1', 'NX', 'EX', 604800) then
+      local fresh
+      local idx = event.load_test_index
+      -- Compact retry ledger for the load generator's canonical IDs only.
+      if not record.invalid and type(idx) == 'number' and idx >= 0 and idx < 10000000
+          and type(event.load_test_run_id) == 'string'
+          and record.event_id == event.load_test_run_id .. '-' .. tostring(idx) then
+        local ledger = 'factorypulse:loadtest:' .. event.load_test_run_id .. ':seen'
+        fresh = redis.call('SETBIT', ledger, idx, 1) == 0
+        if fresh then redis.call('EXPIRE', ledger, 604800) end
+      else
+        fresh = redis.call('SET', marker, '1', 'NX', 'EX', 604800)
+      end
+      if fresh then
         if record.invalid then
           errors = errors + 1
           redis.call('INCRBY', 'factorypulse:metrics:dlq_total', 1)
@@ -245,7 +261,10 @@ def _redis_sink(rows, kind, invalid_rows):
           local payload = cjson.encode(event)
           redis.call('SET', 'factorypulse:' .. record.kind .. ':latest:' .. event.machine_id, payload, 'EX', 86400)
           redis.call('PUBLISH', 'factorypulse:live', cjson.encode({type=record.kind, data=event}))
-          redis.call('INCRBY', 'factorypulse:metrics:hot_writes_total', 1)
+          if present(record.sent_ms) then
+            local clock = redis.call('TIME')
+            record.e2e_latency_ms = math.max(0, clock[1]*1000 + clock[2]/1000 - record.sent_ms)
+          end
           if present(event.load_test_run_id) then
             redis.call('INCRBY', 'factorypulse:loadtest:' .. event.load_test_run_id .. ':processed', 1)
             local load_index = tonumber(event.load_test_index)
@@ -269,6 +288,8 @@ def _redis_sink(rows, kind, invalid_rows):
             redis.call('PUBLISH', 'factorypulse:live', cjson.encode({type='alert', data=record.alert}))
           end
           if present(record.prediction) then
+            scored = scored + 1
+            redis.call('LPUSH', 'factorypulse:metrics:ai_latency_ms', record.ai_latency_ms)
             redis.call('LPUSH', 'factorypulse:predictions', cjson.encode(record.prediction))
             redis.call('LTRIM', 'factorypulse:predictions', 0, 999)
             redis.call('PUBLISH', 'factorypulse:live', cjson.encode({type='prediction', data=record.prediction}))
@@ -279,7 +300,12 @@ def _redis_sink(rows, kind, invalid_rows):
         end
       end
     end
+    if scored > 0 then
+      redis.call('INCRBY', 'factorypulse:metrics:ai_scored_total', scored)
+      redis.call('LTRIM', 'factorypulse:metrics:ai_latency_ms', 0, 9999)
+    end
     if processed > 0 then
+      redis.call('INCRBY', 'factorypulse:metrics:hot_writes_total', processed)
       redis.call('INCRBY', 'factorypulse:metrics:stream_processed_total', processed)
     end
     if has_latency then
@@ -288,7 +314,6 @@ def _redis_sink(rows, kind, invalid_rows):
     return {processed, errors}
     """
     records = []
-    now = datetime.now(timezone.utc)
     for row in rows:
         item = _jsonable(row)
         for key in list(item):
@@ -297,18 +322,18 @@ def _redis_sink(rows, kind, invalid_rows):
         event_id = item.get("event_id")
         if not event_id:
             continue
-        latency = None
+        sent_ms = None
         sent_at = row.get("sent_at")
         if sent_at is not None:
             if sent_at.tzinfo is None:
                 sent_at = sent_at.replace(tzinfo=timezone.utc)
-            latency = round(max(0, (now - sent_at).total_seconds() * 1000), 2)
+            sent_ms = int(sent_at.timestamp() * 1000)
         records.append({
             "event": item,
             "event_id": event_id,
             "kind": kind,
             "invalid": False,
-            "e2e_latency_ms": latency,
+            "sent_ms": sent_ms,
             "ai_latency_ms": item.get("ai_inference_ms"),
             "alert": item.pop("alert", None),
             "prediction": item.pop("prediction", None),
@@ -337,19 +362,85 @@ def _redis_sink(rows, kind, invalid_rows):
     try:
         run_script = client.register_script(script)
         for offset in range(0, len(records), 500):
-            run_script(args=[json.dumps(records[offset:offset + 500])])
+            run_script(args=[json.dumps(records[offset:offset + 500], separators=(",", ":"))])
     finally:
         client.close()
 
 
-def persist_batch(df, batch_id, kind, model=None):
-    from postgres_sink import (
-        ensure_prediction_table,
-        ensure_telemetry_table,
-        load_machine_reference,
-        upsert_predictions,
-        upsert_telemetry,
+def _write_bronze(valid, kind, batch_id):
+    valid.coalesce(PARQUET_WRITE_PARTITIONS).write.mode("overwrite").partitionBy(
+        "plant_id"
+    ).parquet(f"{DATA}/bronze/{kind}/batch_id={_batch_id_label(batch_id)}")
+
+
+def _score_and_store(rows, batch_id, model):
+    from postgres_sink import upsert_predictions, upsert_telemetry
+
+    predictions = []
+    model_predictions = []
+    if model is not None:
+        from ml_models.inference import score_events
+
+        inference_started = time.perf_counter()
+        model_predictions = score_events(model, rows)
+        LOG.info(
+            "Scored model batch_id=%s rows=%s elapsed_seconds=%.3f",
+            batch_id,
+            len(model_predictions),
+            time.perf_counter() - inference_started,
+        )
+
+    upsert_telemetry(rows)
+    LOG.info(
+        "Wrote PostgreSQL telemetry batch_id=%s rows=%s",
+        batch_id,
+        len(rows),
     )
+    for index, row in enumerate(rows):
+        prediction = model_predictions[index] if model_predictions else None
+        anomaly_reasons = []
+        if row.get("temperature_c") is not None and row["temperature_c"] > 90:
+            anomaly_reasons.append("high temperature")
+        if row.get("vibration_mm_s") is not None and row["vibration_mm_s"] > 8:
+            anomaly_reasons.append("high vibration")
+        if row.get("pressure_bar") is not None and row["pressure_bar"] < 2:
+            anomaly_reasons.append("low pressure")
+        if row.get("health") is not None and row["health"] < 50:
+            anomaly_reasons.append("low health")
+        if row.get("status") == "FAULT":
+            anomaly_reasons.append("machine fault")
+        if prediction is not None:
+            row["ai_inference_ms"] = prediction["inference_ms"]
+            row["prediction"] = prediction
+            predictions.append(prediction)
+            if prediction["risk_level"] == "HIGH":
+                anomaly_reasons.append("high predicted failure risk")
+        if anomaly_reasons:
+            row["alert"] = {
+                "event_id": row["event_id"],
+                "machine_id": row["machine_id"],
+                "plant_id": row["plant_id"],
+                "event_time": row["event_time"].isoformat(),
+                "severity": (
+                    "CRITICAL"
+                    if row.get("status") == "FAULT"
+                    or (row.get("health") is not None and row["health"] < 50)
+                    else "HIGH"
+                ),
+                "message": "Anomaly detected: " + ", ".join(anomaly_reasons),
+                "risk_score": prediction["risk_score"] if prediction else None,
+            }
+    if predictions:
+        upsert_predictions(predictions)
+        LOG.info(
+            "Wrote PostgreSQL predictions batch_id=%s rows=%s",
+            batch_id,
+            len(predictions),
+        )
+
+
+def persist_batch(df, batch_id, kind, model=None):
+    from postgres_sink import load_machine_reference
 
     batch_started = time.perf_counter()
     LOG.info("Starting micro-batch kind=%s batch_id=%s", kind, batch_id)
@@ -358,12 +449,11 @@ def persist_batch(df, batch_id, kind, model=None):
         raise RuntimeError(
             "PostgreSQL machine registry is empty; run backend migrations and seed first."
         )
-    reference_df = df.sparkSession.createDataFrame(
-        [(machine_id, plant_id) for machine_id, plant_id in reference.items()],
-        ["machine_id", "reference_plant_id"],
-    )
+    # The small plant registry becomes a JVM literal, avoiding a Python
+    # worker job and broadcast exchange for every trigger on both topics.
+    plants = from_json(lit(json.dumps(reference)), MapType(StringType(), StringType()))
     classified = (
-        df.join(broadcast(reference_df), "machine_id", "left")
+        df.withColumn("reference_plant_id", element_at(plants, col("machine_id")))
         .withColumn("_dlq_reason", _validation_reason(kind))
         .withColumn(
             "plant_id",
@@ -378,7 +468,15 @@ def persist_batch(df, batch_id, kind, model=None):
     )
     try:
         classification_started = time.perf_counter()
-        invalid_rows = [row.asDict(recursive=True) for row in invalid.collect()]
+        # Materialize the stateful batch once. Both paths need Python rows.
+        rows, invalid_rows = [], []
+        for row in classified.collect():
+            item = row.asDict()
+            if item["_dlq_reason"] is not None:
+                invalid_rows.append(item)
+            else:
+                del item["_dlq_reason"], item["reference_plant_id"]
+                rows.append(item)
         LOG.info(
             "Classified micro-batch kind=%s batch_id=%s invalid_rows=%s "
             "elapsed_seconds=%.3f",
@@ -390,95 +488,19 @@ def persist_batch(df, batch_id, kind, model=None):
         if invalid_rows:
             publish_dlq(invalid, kind, batch_id)
 
-        bronze_started = time.perf_counter()
-        valid.coalesce(PARQUET_WRITE_PARTITIONS).write.mode("overwrite").partitionBy(
-            "plant_id"
-        ).parquet(
-            f"{DATA}/bronze/{kind}/batch_id={_batch_id_label(batch_id)}"
-        )
-        LOG.info(
-            "Wrote Bronze micro-batch kind=%s batch_id=%s elapsed_seconds=%.3f",
-            kind,
-            batch_id,
-            time.perf_counter() - bronze_started,
-        )
-        rows = [row.asDict(recursive=True) for row in valid.collect()]
-        LOG.info(
-            "Validated micro-batch kind=%s batch_id=%s valid_rows=%s invalid_rows=%s",
-            kind,
-            batch_id,
-            len(rows),
-            len(invalid_rows),
-        )
-        predictions = []
+        if not rows:
+            _redis_sink([], kind, invalid_rows)
+            return
+
+        # Only the calling thread touches Spark. PostgreSQL uses event IDs
+        # for retries. Do not acknowledge the batch until all writes succeed.
         if kind == "telemetry":
-            model_predictions = []
-            if model is not None:
-                from ml_models.inference import score_events
-
-                inference_started = time.perf_counter()
-                model_predictions = score_events(model, rows)
-                LOG.info(
-                    "Scored model batch_id=%s rows=%s elapsed_seconds=%.3f",
-                    batch_id,
-                    len(model_predictions),
-                    time.perf_counter() - inference_started,
-                )
-
-            ensure_telemetry_table()
-            upsert_telemetry(rows)
-            LOG.info(
-                "Wrote PostgreSQL telemetry kind=%s batch_id=%s rows=%s",
-                kind,
-                batch_id,
-                len(rows),
-            )
-            for index, row in enumerate(rows):
-                prediction = model_predictions[index] if model_predictions else None
-                anomaly_reasons = []
-                if row.get("temperature_c") is not None and row["temperature_c"] > 90:
-                    anomaly_reasons.append("high temperature")
-                if row.get("vibration_mm_s") is not None and row["vibration_mm_s"] > 8:
-                    anomaly_reasons.append("high vibration")
-                if row.get("pressure_bar") is not None and row["pressure_bar"] < 2:
-                    anomaly_reasons.append("low pressure")
-                if row.get("health") is not None and row["health"] < 50:
-                    anomaly_reasons.append("low health")
-                if row.get("status") == "FAULT":
-                    anomaly_reasons.append("machine fault")
-                if prediction is not None:
-                    row["ai_inference_ms"] = prediction["inference_ms"]
-                    row["prediction"] = prediction
-                    predictions.append(prediction)
-                    if prediction["risk_level"] == "HIGH":
-                        anomaly_reasons.append("high predicted failure risk")
-                if anomaly_reasons:
-                    row["alert"] = {
-                        "event_id": row["event_id"],
-                        "machine_id": row["machine_id"],
-                        "plant_id": row["plant_id"],
-                        "event_time": row["event_time"].isoformat(),
-                        "severity": (
-                            "CRITICAL"
-                            if row.get("status") == "FAULT"
-                            or (row.get("health") is not None and row["health"] < 50)
-                            else "HIGH"
-                        ),
-                        "message": "Anomaly detected: " + ", ".join(anomaly_reasons),
-                        "risk_score": prediction["risk_score"] if prediction else None,
-                    }
-            if predictions:
-                ensure_prediction_table()
-                upsert_predictions(predictions)
-                LOG.info(
-                    "Wrote PostgreSQL predictions batch_id=%s rows=%s",
-                    batch_id,
-                    len(predictions),
-                )
-        _redis_sink(rows, kind, invalid_rows)
-        LOG.info("Wrote Redis side effects kind=%s batch_id=%s", kind, batch_id)
-
-        if kind == "production" and rows:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                serving = pool.submit(_score_and_store, rows, batch_id, model)
+                _write_bronze(valid, kind, batch_id)
+                serving.result()
+        else:
+            _write_bronze(valid, kind, batch_id)
             valid.groupBy(
                 "plant_id", window("event_time", "1 minute"), "event"
             ).agg(count("*").alias("event_count")).coalesce(
@@ -486,6 +508,9 @@ def persist_batch(df, batch_id, kind, model=None):
             ).write.mode("overwrite").parquet(
                 f"{DATA}/silver/production_windows/batch_id={_batch_id_label(batch_id)}"
             )
+        _redis_sink(rows, kind, invalid_rows)
+        LOG.info("Wrote Redis side effects kind=%s batch_id=%s", kind, batch_id)
+
         LOG.info(
             "Completed micro-batch kind=%s batch_id=%s valid_rows=%s invalid_rows=%s "
             "elapsed_seconds=%.3f",
@@ -523,7 +548,12 @@ def main():
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
+    from postgres_sink import ensure_prediction_table, ensure_telemetry_table
+
     model = _load_model()
+    ensure_telemetry_table()
+    if model is not None:
+        ensure_prediction_table()
     telemetry_query = (
         source(spark, "machine-telemetry", telemetry_schema)
         .writeStream.foreachBatch(

@@ -245,23 +245,46 @@ python ml_models/train_model.py --input batch/data/raw/ai4i2020.csv
 
 The model uses RPM, the feature shared by the AI4I label set and live telemetry, and writes the artifact/model card under `ml_models/artifacts/` (ignored by Git). Spark loads that artifact when it is present; absent artifacts disable AI scoring explicitly rather than emitting synthetic predictions. The model card reports held-out ROC-AUC, average precision, the review threshold, and the limitations of benchmark-only training. Review and validate model thresholds with plant-specific labeled data before operational use.
 
-Run the 1,000 EPS gate first, only after the stream has caught up to Kafka and the services and model are ready. Keep the actual run output in `evidence/`:
+### Verify Checkpoint 3 and the final on a local Compose stack
+
+Use the repository root, Docker Desktop with the local context, and the trained model above. Allow space for about four million events, predictions, Kafka logs, Spark state and Parquet. The commands below assume the default host Kafka and Redis ports. Keep the existing checkpoint namespace and volumes. Do not reset offsets or counters. Check that backend beacon settings are present locally if you want live reporting.
+
+The load generator supplies **both** event streams. Pause the regular producers during measurement so they do not compete for capacity. Use a one-second trigger to leave more of the 3 s latency budget for processing. Recreate the streaming service to load the new Python code and model. Wait until Spark has connected, drained any backlog and completed its initial batches before starting the timed test. Keep the dashboard open for live updates.
 
 ```powershell
-$evidence = "evidence\checkpoint3-1000eps-600s-$(Get-Date -Format yyyyMMdd-HHmmss).log"
-python tests/load_test.py --rate 1000 --seconds 600 --wait-for-processing --processing-timeout 900 2>&1 | Tee-Object -FilePath $evidence
-if ($LASTEXITCODE -ne 0) { throw "The 1,000 EPS full-pipeline gate failed; inspect $evidence" }
+python -m pip install -r kafka/requirements.txt
+New-Item -ItemType Directory -Force evidence | Out-Null
+docker compose stop producer-machine producer-production
+$env:SPARK_TRIGGER_INTERVAL = "1 second"
+docker compose up -d --force-recreate --no-deps streaming
+docker compose logs --tail 50 streaming
 ```
 
-Do not run the final 5,000 EPS gate unless the 1,000 EPS gate passes. Save its raw output separately:
+Checkpoint 3 offers 1,100 events/s for 110 seconds. After warm-up it requires at least 1,000 Kafka acknowledgements/s and 1,000 processed events/s over a measured window of at least 60 seconds.
 
 ```powershell
-$evidence = "evidence\final-5000eps-600s-$(Get-Date -Format yyyyMMdd-HHmmss).log"
-python tests/load_test.py --rate 5000 --seconds 600 --wait-for-processing --processing-timeout 900 2>&1 | Tee-Object -FilePath $evidence
-if ($LASTEXITCODE -ne 0) { throw "The 5,000 EPS full-pipeline gate failed; inspect $evidence" }
+$stamp = Get-Date -Format yyyyMMdd-HHmmss
+python tests/load_test.py --checkpoint 3 | Tee-Object "evidence/checkpoint3-$stamp.log"
+if ($LASTEXITCODE -ne 0) { throw "Checkpoint 3 failed. Inspect the report and streaming logs." }
 ```
 
-The report uses a unique run ID in every event and reports only that run's delivered/processed/error counts, Kafka acknowledgement p50/p95/p99, end-to-end p95, and model inference p95. A full-pipeline pass requires all delivered events to be processed, zero DLQ processing errors, throughput at least 95% of target, end-to-end p95 below 3 seconds, and AI inference p95 below 500 ms. The streaming checkpoint namespace is versioned so state-partition changes can be rolled out without reusing an incompatible Spark state store; PostgreSQL event IDs, Redis retry markers, and batch output paths make replay idempotent. The local single-broker Compose stack does not prove production HA.
+Only after Checkpoint 3 passes, run the following on an isolated test stack. **This command sends SIGKILL to the single Compose spark-worker and starts it again.** It offers 5,300 events/s for 730 seconds. After warm-up the measured Kafka and stream averages must both reach 5,000 events/s over at least 600 seconds. Only then does the fault run, with traffic continuing. The report includes interval rates so stalls remain visible. The test requires a changed worker start time, subsequent Kafka and stream progress, and every generated event ID at the sink.
+
+```powershell
+$stamp = Get-Date -Format yyyyMMdd-HHmmss
+python tests/load_test.py --checkpoint final --kill-worker | Tee-Object "evidence/final-$stamp.log"
+if ($LASTEXITCODE -ne 0) { throw "Final failed. Inspect the report and streaming logs." }
+```
+
+Both modes also check whole-run throughput (at least 95% of offered load), zero delivery and processing errors, exact counts, and sampled p95 below 3,000 ms end to end and 500 ms for inference. Every hundredth index contributes latency samples when available. End-to-end timing runs from generation to the Redis hot write, so synchronize clocks. The per-run Redis bitmap expires after seven days and covers up to ten million indices. It verifies ID coverage at the sink, not broker redundancy. A test pass does not guarantee portal acceptance. Retain the raw reports and worker/streaming logs with UTC timestamps.
+
+When finished, including after a failed run, restore the regular producers and prior trigger configuration. If interrupted during recovery, first check `docker compose ps` and start the worker if needed.
+
+```powershell
+docker compose start spark-worker producer-machine producer-production
+Remove-Item Env:SPARK_TRIGGER_INTERVAL -ErrorAction SilentlyContinue
+docker compose up -d --no-deps streaming
+```
 
 Run the application tests and dashboard build:
 
