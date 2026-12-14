@@ -41,6 +41,10 @@
     "event_time": {
       "type": "string",
       "format": "date-time"
+    },
+    "sent_at": {
+      "type": "string",
+      "format": "date-time"
     }
   },
   "required": [

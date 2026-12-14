@@ -5,6 +5,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql.functions import (
     count, sum, avg, round, desc
 )
+from metrics import publish_batch_metrics
 
 # Project root: BDA-Hackathon-/batch
 PROJECT_ROOT = os.path.abspath(
@@ -51,6 +52,7 @@ try:
 
     failure_summary.show()
 
+    gold_rows = failure_summary.count()
     failure_summary.write.mode("overwrite").parquet(
         os.path.join(gold_path, "failure_summary")
     )
@@ -66,6 +68,7 @@ try:
 
     failure_analysis.show()
 
+    gold_rows += failure_analysis.count()
     failure_analysis.write.mode("overwrite").parquet(
         os.path.join(gold_path, "failure_type_analysis")
     )
@@ -85,6 +88,7 @@ try:
     )
 
     product_analysis.show()
+    gold_rows += product_analysis.count()
 
     product_analysis.write.mode("overwrite").parquet(
         os.path.join(gold_path, "product_analysis")
@@ -106,12 +110,14 @@ try:
     )
 
     product_metrics.show(10, truncate=False)
+    gold_rows += product_metrics.count()
 
     product_metrics.write.mode("overwrite").parquet(
         os.path.join(gold_path, "product_metrics")
     )
 
-    print("\nAll Gold tables created successfully!")
+    publish_batch_metrics(gold_rows=gold_rows)
+    print(f"\nAll Gold tables created successfully; rows written: {gold_rows}")
 
 finally:
     spark.stop()

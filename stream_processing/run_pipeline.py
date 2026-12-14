@@ -1,5 +1,6 @@
 """Spark Structured Streaming: validate, deduplicate, watermark, persist and publish live state."""
 import json, os
+from datetime import datetime, timezone
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, from_json, to_timestamp, current_timestamp, window, count, lit, to_json, struct, coalesce
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
@@ -10,14 +11,14 @@ CHECKPOINT=os.getenv("CHECKPOINT_BASE_PATH",DATA+"/checkpoints")
 REDIS_HOST=os.getenv("REDIS_HOST","redis")
 REDIS_PORT=int(os.getenv("REDIS_PORT","6379"))
 DLQ_TOPIC=os.getenv("KAFKA_DLQ_TOPIC","machine-dlq")
-telemetry_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("temperature_c",DoubleType()),StructField("vibration_mm_s",DoubleType()),StructField("rpm",IntegerType()),StructField("current_a",DoubleType()),StructField("pressure_bar",DoubleType()),StructField("health",DoubleType()),StructField("status",StringType())])
-production_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("event",StringType()),StructField("quantity",IntegerType()),StructField("operator_id",StringType())])
+telemetry_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("sent_at",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("temperature_c",DoubleType()),StructField("vibration_mm_s",DoubleType()),StructField("rpm",IntegerType()),StructField("current_a",DoubleType()),StructField("pressure_bar",DoubleType()),StructField("health",DoubleType()),StructField("status",StringType())])
+production_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("sent_at",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("event",StringType()),StructField("quantity",IntegerType()),StructField("operator_id",StringType())])
 
 def source(spark,topic,schema):
     raw=spark.readStream.format("kafka").option("kafka.bootstrap.servers",KAFKA).option("subscribe",topic).option("startingOffsets","earliest").option("failOnDataLoss","false").load()
     parsed=raw.select(from_json(col("value").cast("string"),schema).alias("v")).select("v.*")
     ts=col("event_time") if "event_time" in parsed.columns else col("timestamp")
-    return parsed.withColumn("event_time",to_timestamp(ts)).withColumn("ingested_at",current_timestamp()).filter(col("event_id").isNotNull() & col("machine_id").isNotNull() & col("plant_id").isNotNull() & col("event_time").isNotNull())
+    return parsed.withColumn("event_time",to_timestamp(ts)).withColumn("sent_at",to_timestamp("sent_at")).withColumn("ingested_at",current_timestamp()).filter(col("event_id").isNotNull() & col("machine_id").isNotNull() & col("plant_id").isNotNull() & col("event_time").isNotNull())
 
 def publish_dlq(df, checkpoint_suffix):
     if df.rdd.isEmpty():
@@ -61,22 +62,43 @@ def persist_batch(df,batch_id,kind):
     import redis
     client=redis.Redis(host=REDIS_HOST,port=REDIS_PORT,decode_responses=True)
     try:
+        marker_pipe = client.pipeline(transaction=False)
         for item in rows:
+            marker_pipe.set(
+                f"factorypulse:processed:{kind}:{item['event_id']}",
+                "1",
+                nx=True,
+                ex=604800,
+            )
+        fresh_items = marker_pipe.execute()
+        write_pipe = client.pipeline(transaction=False)
+        processed_count = 0
+        processed_at = datetime.now(timezone.utc)
+        for item, is_new in zip(rows, fresh_items):
             # Avoid double-counting production/alerts when Spark retries a batch.
-            event_id = item.get("event_id")
-            if event_id and not client.set(
-                f"factorypulse:processed:{kind}:{event_id}", "1", nx=True, ex=604800
-            ):
+            if not is_new:
                 continue
+            processed_count += 1
             payload={k:(v.isoformat() if hasattr(v,"isoformat") else v) for k,v in item.items()}
-            client.set(f"factorypulse:{kind}:latest:{item.get('machine_id','unknown')}",json.dumps(payload),ex=86400)
-            client.publish("factorypulse:live",json.dumps({"type":kind,"data":payload}))
+            write_pipe.set(f"factorypulse:{kind}:latest:{item.get('machine_id','unknown')}",json.dumps(payload),ex=86400)
+            write_pipe.publish("factorypulse:live",json.dumps({"type":kind,"data":payload}))
+            sent_at = item.get("sent_at")
+            if sent_at is not None:
+                if sent_at.tzinfo is None:
+                    sent_at = sent_at.replace(tzinfo=timezone.utc)
+                latency_ms = max(0, (processed_at - sent_at).total_seconds() * 1000)
+                write_pipe.lpush("factorypulse:metrics:e2e_latency_ms", f"{latency_ms:.2f}")
             if kind=="telemetry" and ((item.get("health") is not None and item["health"] < 50) or item.get("status")=="FAULT"):
                 alert={"event_id":item["event_id"],"machine_id":item["machine_id"],"plant_id":item["plant_id"],"event_time":payload["event_time"],"severity":"CRITICAL","message":"Machine health threshold or fault state detected."}
-                client.lpush("factorypulse:alerts",json.dumps(alert)); client.ltrim("factorypulse:alerts",0,499)
-                client.publish("factorypulse:live",json.dumps({"type":"alert","data":alert}))
+                write_pipe.lpush("factorypulse:alerts",json.dumps(alert)); write_pipe.ltrim("factorypulse:alerts",0,499)
+                write_pipe.publish("factorypulse:live",json.dumps({"type":"alert","data":alert}))
             if kind=="production":
-                client.hincrby(f"factorypulse:production:counts:{item['plant_id']}",item.get("event","UNKNOWN"),1)
+                write_pipe.hincrby(f"factorypulse:production:counts:{item['plant_id']}",item.get("event","UNKNOWN"),1)
+        if processed_count:
+            write_pipe.incrby("factorypulse:metrics:stream_processed_total", processed_count)
+            write_pipe.incrby("factorypulse:metrics:hot_writes_total", processed_count)
+            write_pipe.ltrim("factorypulse:metrics:e2e_latency_ms", 0, 9999)
+            write_pipe.execute()
     finally:
         client.close()
 

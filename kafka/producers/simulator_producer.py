@@ -16,6 +16,7 @@ from kafka.config import (
     MACHINE_ALERTS_TOPIC,
     MACHINE_DLQ_TOPIC
 )
+from kafka.metrics import CounterReporter
 
 
 # 1. Load JSON schemas
@@ -36,8 +37,11 @@ def create_producer():
     producer = Producer({
         "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
         "acks": "all",
+        "enable.idempotence": True,
         "retries": 5,
-        "message.timeout.ms": 10000
+        "message.timeout.ms": 10000,
+        "linger.ms": 5,
+        "compression.type": "lz4",
     })
 
     print("Kafka Producer Created Successfully!")
@@ -47,15 +51,18 @@ def create_producer():
 
 # 3. Delivery confirmation
 
-def delivery_report(error, message):
+def delivery_report(metrics, error, message):
 
     if error is not None:
+        metrics.increment("kafka_delivery_errors_total")
         print("Message delivery failed:", error)
+    else:
+        metrics.increment("kafka_events_total")
 
 
 # 4. Send message to Kafka
 
-def send_to_kafka(producer, topic, key, payload):
+def send_to_kafka(producer, topic, key, payload, metrics):
 
     while True:
 
@@ -65,7 +72,7 @@ def send_to_kafka(producer, topic, key, payload):
                 topic=topic,
                 key=key,
                 value=json.dumps(payload),
-                callback=delivery_report
+                callback=lambda error, message: delivery_report(metrics, error, message)
             )
 
             producer.poll(0)
@@ -80,7 +87,7 @@ def send_to_kafka(producer, topic, key, payload):
 
 # 5. Validate and route messages
 
-def publish_message(producer, message):
+def publish_message(producer, message, metrics):
 
     machine_id = "UNKNOWN"
 
@@ -97,8 +104,10 @@ def publish_message(producer, message):
 
         data = data.copy()
 
-        data["event_id"] = str(uuid.uuid4())
-        data["event_time"] = data.get("timestamp")
+        now = datetime.now(timezone.utc).isoformat()
+        data.setdefault("event_id", str(uuid.uuid4()))
+        data.setdefault("event_time", data.get("timestamp") or now)
+        data.setdefault("sent_at", now)
         if message_type == "machine_event":
             data["quantity"] = 1 if data.get("event") == "PRODUCTION" else 0
 
@@ -136,7 +145,7 @@ def publish_message(producer, message):
         else:
             raise ValueError("Unsupported message type")
 
-        send_to_kafka(producer, topic, machine_id, data)
+        send_to_kafka(producer, topic, machine_id, data, metrics)
 
         return topic
 
@@ -154,7 +163,8 @@ def publish_message(producer, message):
             producer,
             MACHINE_DLQ_TOPIC,
             machine_id,
-            dlq_message
+            dlq_message,
+            metrics
         )
 
         return MACHINE_DLQ_TOPIC
@@ -164,6 +174,7 @@ def publish_message(producer, message):
 
 def run():
 
+    metrics = CounterReporter()
     producer = create_producer()
 
     print("FactoryPulse JSON schemas loaded successfully!")
@@ -193,20 +204,16 @@ def run():
 
                 message = json.loads(line)
 
-                topic = publish_message(producer, message)
+                metrics.increment("simulator_events_total")
+                topic = publish_message(producer, message, metrics)
 
                 count += 1
 
                 if count <= 5:
                     print(f"Message sent to {topic}")
 
-                if count % 100 == 0:
-
-                    producer.flush()
-
-                    print(
-                        f"Total messages processed: {count}"
-                    )
+                if count % 1000 == 0:
+                    print(f"Total messages processed: {count}", flush=True)
 
             except json.JSONDecodeError as error:
 
@@ -222,7 +229,8 @@ def run():
                     producer,
                     MACHINE_DLQ_TOPIC,
                     "UNKNOWN",
-                    dlq_message
+                    dlq_message,
+                    metrics
                 )
 
     except KeyboardInterrupt:
@@ -235,6 +243,7 @@ def run():
         process.wait()
 
         remaining = producer.flush(10)
+        metrics.close()
 
         if remaining:
             print("Messages still pending:", remaining)

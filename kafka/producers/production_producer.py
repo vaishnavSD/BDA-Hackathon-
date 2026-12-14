@@ -16,14 +16,19 @@ from kafka.config import (
     PRODUCTION_EVENTS_TOPIC,
     MACHINE_DLQ_TOPIC,
 )
+from kafka.metrics import CounterReporter
 
 
-def delivery_report(error, message):
+def delivery_report(metrics, error, message):
     if error is not None:
+        metrics.increment("kafka_delivery_errors_total")
         print(f"Kafka delivery failed: {error}", file=sys.stderr)
+    else:
+        metrics.increment("kafka_events_total")
 
 
 def main():
+    metrics = CounterReporter()
     producer = Producer({
         "bootstrap.servers": KAFKA_BOOTSTRAP_SERVERS,
         "acks": "all",
@@ -45,11 +50,13 @@ def main():
             line = line.strip()
             if not line:
                 continue
+            metrics.increment("simulator_events_total")
             try:
                 envelope = json.loads(line)
                 event = envelope.get("data")
                 if envelope.get("topic") != "production_event" or not isinstance(event, dict):
                     raise ValueError("Expected production_event envelope with object data")
+                event.setdefault("sent_at", datetime.now(timezone.utc).isoformat())
                 required = ("event_id", "event_time", "machine_id", "plant_id", "event", "quantity")
                 missing = [field for field in required if event.get(field) is None]
                 if missing:
@@ -58,7 +65,7 @@ def main():
                     PRODUCTION_EVENTS_TOPIC,
                     key=str(event["machine_id"]),
                     value=json.dumps(event),
-                    callback=delivery_report,
+                    callback=lambda error, message: delivery_report(metrics, error, message),
                 )
                 producer.poll(0)
                 sent += 1
@@ -75,7 +82,7 @@ def main():
                     MACHINE_DLQ_TOPIC,
                     key="production",
                     value=json.dumps(dead_letter),
-                    callback=delivery_report,
+                    callback=lambda error, message: delivery_report(metrics, error, message),
                 )
                 producer.poll(0)
     except KeyboardInterrupt:
@@ -86,6 +93,7 @@ def main():
         process.terminate()
         process.wait(timeout=10)
         remaining = producer.flush(30)
+        metrics.close()
         if remaining:
             print(f"Messages still pending at shutdown: {remaining}", file=sys.stderr)
         print(f"Production producer stopped; published {sent} events.", flush=True)

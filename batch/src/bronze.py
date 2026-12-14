@@ -1,6 +1,7 @@
 
 import os
 from pyspark.sql import SparkSession
+from pyspark.sql.functions import current_timestamp, input_file_name
 
 # Project root: BDA-Hackathon-
 PROJECT_ROOT = os.path.abspath(
@@ -37,6 +38,14 @@ try:
         .option("header", True)
         .option("inferSchema", True)
         .csv(input_path)
+    )
+
+    if not df.columns:
+        raise ValueError(f"Input dataset has no columns: {input_path}")
+
+    df = (
+        df.withColumn("_source_file", input_file_name())
+        .withColumn("_ingested_at", current_timestamp())
     )
 
     print("\n========== SOURCE DATA ==========")

@@ -95,6 +95,7 @@ Implement Spark batch jobs for historical files and archived events. Organize pr
 - **Gold:** produce business-ready aggregates such as machine utilization, downtime, production efficiency and failure frequency.
 
 Use Parquet for analytical datasets. Keep jobs repeatable and document input/output paths.
+The scheduled Airflow DAG runs Bronze → Silver → a fail-fast Silver quality gate → Gold hourly. Place the AI4I 2020 CSV at `batch/data/raw/ai4i2020.csv` before triggering it. Bronze stores the source path and ingestion timestamp; Silver removes duplicate IDs and invalid rows; the quality gate checks required Gold inputs, nulls, unique IDs, binary failure flags and sensor ranges. The local equivalent is `python batch/main.py`; Parquet outputs are written under `batch/data/bronze/`, `batch/data/silver/` and `batch/data/gold/`. Redis metric publishing is best-effort and logs a warning if Redis is unavailable.
 
 Suggested contents:
 - `bronze_ingestion.py`

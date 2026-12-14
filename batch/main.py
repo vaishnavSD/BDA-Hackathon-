@@ -5,27 +5,35 @@ from pathlib import Path
 
 BATCH_DIR = Path(__file__).resolve().parent
 
-steps = [
+STEPS = [
     ("BRONZE", BATCH_DIR / "src" / "bronze.py"),
     ("SILVER", BATCH_DIR / "src" / "silver.py"),
-    ("GOLD", BATCH_DIR / "src" / "gold.py")
+    ("QUALITY GATE", BATCH_DIR / "src" / "quality_checks.py"),
+    ("GOLD", BATCH_DIR / "src" / "gold.py"),
 ]
 
-for name, script in steps:
 
-    print(f"\n{'=' * 50}")
-    print(f"Starting {name} Layer")
-    print(f"{'=' * 50}")
+def main():
+    for name, script in STEPS:
+        print(f"\n{'=' * 50}")
+        print(f"Starting {name}")
+        print(f"{'=' * 50}")
 
-    result = subprocess.run(
-        [sys.executable, str(script)],
-        cwd=str(BATCH_DIR)
-    )
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=str(BATCH_DIR),
+            check=False,
+        )
 
-    if result.returncode != 0:
-        print(f"\n{name} Layer Failed!")
-        sys.exit(result.returncode)
+        if result.returncode != 0:
+            print(f"\n{name} failed.")
+            return result.returncode
 
-    print(f"\n{name} Layer Completed Successfully!")
+        print(f"\n{name} completed successfully.")
 
-print("\nFactoryPulse Batch ETL Completed Successfully!")
+    print("\nFactoryPulse Batch ETL completed successfully.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

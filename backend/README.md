@@ -30,6 +30,10 @@ uvicorn app.main:app --reload
 
 API documentation is at `http://localhost:8000/docs`.
 
+## Optional hackathon beacon
+
+Set `HACK_BEACON_API_KEY` and `HACK_BEACON_KEY` in the repository-root `.env` to enable the backend's 10-second heartbeat. The API key and team beacon key are not stored in source control. Throughput, processed counts, Redis writes, active WebSocket clients and end-to-end latency are read from runtime counters. Gold rows and quality-check counts are updated by the batch DAG. AI metrics remain zero until a real inference path is connected. The `lag` field is an estimate based on delivered minus processed event totals, not Kafka consumer-group offset lag.
+
 ## Implemented endpoints
 
 - `GET /health` — API, PostgreSQL and Redis health.

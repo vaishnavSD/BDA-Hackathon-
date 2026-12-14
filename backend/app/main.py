@@ -6,11 +6,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.api import router
 from app.config import get_settings
 from app.db import engine
 from app.schemas import ComponentStatus, HealthResponse
+from app.services.hack_beacon import run_hack_beacon
 from app.services.health import check_postgres, check_redis
 
 settings = get_settings()
@@ -19,9 +21,28 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    yield
-    if engine is not None:
-        await engine.dispose()
+    beacon_task = None
+    if settings.redis_url:
+        client = Redis.from_url(settings.redis_url, decode_responses=True)
+        try:
+            await client.set("factorypulse:metrics:ws_clients", 0)
+        except RedisError:
+            logger.exception("Unable to initialize live WebSocket metric")
+        finally:
+            await client.aclose()
+    if settings.hack_beacon_enabled:
+        beacon_task = asyncio.create_task(run_hack_beacon(settings), name="hack-beacon")
+    try:
+        yield
+    finally:
+        if beacon_task is not None:
+            beacon_task.cancel()
+            try:
+                await beacon_task
+            except asyncio.CancelledError:
+                pass
+        if engine is not None:
+            await engine.dispose()
 
 
 app = FastAPI(title=settings.app_name, description="FactoryPulse live operations API", version="0.2.0", lifespan=lifespan)
@@ -53,7 +74,10 @@ async def live_updates(websocket: WebSocket) -> None:
         return
     client = Redis.from_url(settings.redis_url, decode_responses=True)
     pubsub = client.pubsub()
+    registered = False
     try:
+        await client.incr("factorypulse:metrics:ws_clients")
+        registered = True
         await pubsub.subscribe("factorypulse:live")
         await websocket.send_json({"type":"status","state":"connected","message":"Subscribed to live factory events."})
         async for message in pubsub.listen():
@@ -68,5 +92,10 @@ async def live_updates(websocket: WebSocket) -> None:
     except Exception:
         logger.exception("WebSocket Redis subscription failed")
     finally:
+        if registered:
+            try:
+                await client.decr("factorypulse:metrics:ws_clients")
+            except RedisError:
+                logger.exception("Unable to decrement live WebSocket metric")
         await pubsub.aclose()
         await client.aclose()

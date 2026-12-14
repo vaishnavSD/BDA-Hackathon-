@@ -78,15 +78,31 @@ services:
   producer-machine:
     build: {context: ., dockerfile: docker/producer.Dockerfile}
     command: ["python","-m","kafka.producers.simulator_producer"]
-    environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092}
-    depends_on: {kafka-init: {condition: service_completed_successfully}}
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+      SIMULATOR_MACHINES: ${SIMULATOR_MACHINES:-300}
+      SIMULATOR_EVENTS_PER_SECOND: ${SIMULATOR_EVENTS_PER_SECOND:-1000}
+      LATE_EVENT_RATE: ${LATE_EVENT_RATE:-0.02}
+      DUPLICATE_EVENT_RATE: ${DUPLICATE_EVENT_RATE:-0.01}
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
     networks: [factorypulse]
     restart: unless-stopped
   producer-production:
     build: {context: ., dockerfile: docker/producer.Dockerfile}
     command: ["python","-m","kafka.producers.production_producer"]
-    environment: {KAFKA_BOOTSTRAP_SERVERS: kafka:9092}
-    depends_on: {kafka-init: {condition: service_completed_successfully}}
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+      PRODUCTION_EVENTS_PER_SECOND: ${PRODUCTION_EVENTS_PER_SECOND:-100}
+      SIMULATOR_MACHINES: ${SIMULATOR_MACHINES:-300}
+      LATE_EVENT_RATE: ${LATE_EVENT_RATE:-0.02}
+      DUPLICATE_EVENT_RATE: ${DUPLICATE_EVENT_RATE:-0.01}
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
     networks: [factorypulse]
     restart: unless-stopped
   streaming:
@@ -119,8 +135,12 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__EXECUTOR: SequentialExecutor
       AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
     ports: ["${AIRFLOW_PORT:-8082}:8080"]
     volumes: ["./airflow/dags:/opt/airflow/dags","./batch:/opt/factorypulse/batch"]
+    depends_on:
+      redis: {condition: service_healthy}
     networks: [factorypulse]
     restart: unless-stopped
   backend:
@@ -130,6 +150,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-factorypulse}:${POSTGRES_PASSWORD:-factorypulse_local_only}@postgres:5432/${POSTGRES_DB:-factorypulse}
       REDIS_URL: redis://redis:6379/0
       CORS_ORIGINS: http://localhost:5173
+      HACK_BEACON_API_KEY: ${HACK_BEACON_API_KEY:-}
+      HACK_BEACON_KEY: ${HACK_BEACON_KEY:-}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-3}
     ports: ["${API_PORT:-8000}:8000"]
     depends_on:
       postgres: {condition: service_healthy}
