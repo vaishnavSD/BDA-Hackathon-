@@ -22,8 +22,8 @@ jobs:
         working-directory: backend
         run: pytest -q
       - name: Run streaming contract tests
-        run: pytest -q tests
+        run: python -m pytest -q tests
       - name: Validate Docker Compose
         run: docker compose config -q
       - name: Build application images
-        run: docker compose build --parallel 1
+        run: docker compose --parallel 1 build

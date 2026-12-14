@@ -68,11 +68,12 @@ services:
     restart: unless-stopped
   spark-worker:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
+    user: "0:0"
     command: ["/opt/spark/bin/spark-class","org.apache.spark.deploy.worker.Worker","spark://spark-master:7077"]
     depends_on: [spark-master]
-    environment: {SPARK_WORKER_CORES: "${SPARK_WORKER_CORES:-2}", SPARK_WORKER_MEMORY: "${SPARK_WORKER_MEMORY:-2g}", SPARK_WORKER_WEBUI_PORT: "8081"}
+    environment: {SPARK_WORKER_CORES: "${SPARK_WORKER_CORES:-4}", SPARK_WORKER_MEMORY: "${SPARK_WORKER_MEMORY:-4g}", SPARK_WORKER_WEBUI_PORT: "8081"}
     ports: ["${SPARK_WORKER_UI_PORT:-8081}:8081"]
-    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./batch:/opt/factorypulse/batch","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data"]
+    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./batch:/opt/factorypulse/batch","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints"]
     networks: [factorypulse]
     restart: unless-stopped
   producer-machine:
@@ -108,7 +109,7 @@ services:
   streaming:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
     user: "0:0"
-    command: ["/bin/bash","-lc","pip install --no-cache-dir -r /opt/factorypulse/stream_processing/requirements.txt && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
+    command: ["/bin/bash","-lc","pip install --no-cache-dir -r /opt/factorypulse/stream_processing/requirements.txt && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.cores.max=4 --executor-cores 4 --executor-memory 2g --conf spark.sql.shuffle.partitions=8 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       REDIS_HOST: redis
@@ -125,7 +126,7 @@ services:
       redis: {condition: service_healthy}
       postgres: {condition: service_healthy}
       backend: {condition: service_healthy}
-    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./data:/opt/factorypulse/data"]
+    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints"]
     networks: [factorypulse]
     restart: unless-stopped
   airflow:
@@ -180,3 +181,4 @@ volumes:
   kafka_data:
   redis_data:
   postgres_data:
+  spark_checkpoints:

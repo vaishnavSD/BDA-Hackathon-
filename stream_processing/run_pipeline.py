@@ -2,7 +2,7 @@
 import json, os
 from datetime import datetime, timezone
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, from_json, to_timestamp, current_timestamp, window, count, lit, to_json, struct, coalesce
+from pyspark.sql.functions import col, from_json, to_timestamp, current_timestamp, window, count, lit, to_json, struct, coalesce, broadcast
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
 
 KAFKA=os.getenv("KAFKA_BOOTSTRAP_SERVERS","kafka:9092")
@@ -15,7 +15,13 @@ telemetry_schema=StructType([StructField("schema_version",StringType()),StructFi
 production_schema=StructType([StructField("schema_version",StringType()),StructField("event_id",StringType()),StructField("event_time",StringType()),StructField("sent_at",StringType()),StructField("timestamp",StringType()),StructField("machine_id",StringType()),StructField("plant_id",StringType()),StructField("event",StringType()),StructField("quantity",IntegerType()),StructField("operator_id",StringType())])
 
 def source(spark,topic,schema):
-    raw=spark.readStream.format("kafka").option("kafka.bootstrap.servers",KAFKA).option("subscribe",topic).option("startingOffsets","earliest").option("failOnDataLoss","false").load()
+    raw=(spark.readStream.format("kafka")
+        .option("kafka.bootstrap.servers",KAFKA)
+        .option("subscribe",topic)
+        .option("startingOffsets","earliest")
+        .option("failOnDataLoss","false")
+        .option("maxOffsetsPerTrigger",os.getenv("KAFKA_MAX_OFFSETS_PER_TRIGGER","4000"))
+        .load())
     parsed=raw.select(from_json(col("value").cast("string"),schema).alias("v")).select("v.*")
     ts=col("event_time") if "event_time" in parsed.columns else col("timestamp")
     return parsed.withColumn("event_time",to_timestamp(ts)).withColumn("sent_at",to_timestamp("sent_at")).withColumn("ingested_at",current_timestamp()).filter(col("event_id").isNotNull() & col("machine_id").isNotNull() & col("plant_id").isNotNull() & col("event_time").isNotNull())
@@ -44,7 +50,7 @@ def persist_batch(df,batch_id,kind):
         [(machine_id, plant_id) for machine_id, plant_id in reference.items()],
         ["machine_id", "reference_plant_id"],
     )
-    enriched = df.join(reference_df, "machine_id", "left")
+    enriched = df.join(broadcast(reference_df), "machine_id", "left")
     unknown = enriched.filter(col("reference_plant_id").isNull())
     if not unknown.rdd.isEmpty():
         publish_dlq(unknown, f"{kind}-{batch_id}")
