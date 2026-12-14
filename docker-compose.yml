@@ -73,7 +73,7 @@ services:
     depends_on: [spark-master]
     environment: {SPARK_WORKER_CORES: "${SPARK_WORKER_CORES:-4}", SPARK_WORKER_MEMORY: "${SPARK_WORKER_MEMORY:-4g}", SPARK_WORKER_WEBUI_PORT: "8081"}
     ports: ["${SPARK_WORKER_UI_PORT:-8081}:8081"]
-    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./batch:/opt/factorypulse/batch","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints"]
+    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./batch:/opt/factorypulse/batch","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints","bronze_data:/opt/factorypulse/data/bronze"]
     networks: [factorypulse]
     restart: unless-stopped
   producer-machine:
@@ -109,12 +109,19 @@ services:
   streaming:
     image: apache/spark:3.5.6-scala2.12-java17-python3-ubuntu
     user: "0:0"
-    command: ["/bin/bash","-lc","pip install --no-cache-dir -r /opt/factorypulse/stream_processing/requirements.txt && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.cores.max=4 --executor-cores 4 --executor-memory 2g --conf spark.sql.shuffle.partitions=8 --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
+    command: ["/bin/bash","-lc","pip install --no-cache-dir -r /opt/factorypulse/stream_processing/requirements.txt -r /opt/factorypulse/stream_processing/requirements-sinks.txt && /opt/spark/bin/spark-submit --master spark://spark-master:7077 --conf spark.cores.max=${SPARK_MAX_CORES:-4} --executor-cores ${SPARK_EXECUTOR_CORES:-2} --executor-memory ${SPARK_EXECUTOR_MEMORY:-1536m} --conf spark.sql.shuffle.partitions=${SPARK_SHUFFLE_PARTITIONS:-8} --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 /opt/factorypulse/stream_processing/run_pipeline.py"]
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       REDIS_HOST: redis
       FACTORYPULSE_DATA: /opt/factorypulse/data
       CHECKPOINT_BASE_PATH: /opt/factorypulse/data/checkpoints
+      SPARK_CHECKPOINT_NAMESPACE: ${SPARK_CHECKPOINT_NAMESPACE:-v2}
+      MODEL_ARTIFACT_PATH: /opt/factorypulse/ml_models/artifacts/factorypulse_logistic_v1.joblib
+      KAFKA_MAX_OFFSETS_PER_TRIGGER: ${KAFKA_MAX_OFFSETS_PER_TRIGGER:-12000}
+      KAFKA_STARTING_OFFSETS: ${KAFKA_STARTING_OFFSETS:-earliest}
+      PARQUET_WRITE_PARTITIONS: ${PARQUET_WRITE_PARTITIONS:-1}
+      SPARK_TRIGGER_INTERVAL: ${SPARK_TRIGGER_INTERVAL:-2 seconds}
+      SPARK_SHUFFLE_PARTITIONS: ${SPARK_SHUFFLE_PARTITIONS:-8}
       POSTGRES_HOST: postgres
       POSTGRES_DB: ${POSTGRES_DB:-factorypulse}
       POSTGRES_USER: ${POSTGRES_USER:-factorypulse}
@@ -126,7 +133,7 @@ services:
       redis: {condition: service_healthy}
       postgres: {condition: service_healthy}
       backend: {condition: service_healthy}
-    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints"]
+    volumes: ["./stream_processing:/opt/factorypulse/stream_processing","./ml_models:/opt/factorypulse/ml_models","./data:/opt/factorypulse/data","spark_checkpoints:/opt/factorypulse/data/checkpoints","bronze_data:/opt/factorypulse/data/bronze"]
     networks: [factorypulse]
     restart: unless-stopped
   airflow:
@@ -136,12 +143,20 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__EXECUTOR: SequentialExecutor
       AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+      FACTORYPULSE_DATA: /opt/factorypulse/data
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-factorypulse}
+      POSTGRES_USER: ${POSTGRES_USER:-factorypulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factorypulse_local_only}
       REDIS_HOST: redis
       REDIS_PORT: 6379
     ports: ["${AIRFLOW_PORT:-8082}:8080"]
-    volumes: ["./airflow/dags:/opt/airflow/dags","./batch:/opt/factorypulse/batch"]
+    volumes: ["./airflow/dags:/opt/airflow/dags","./batch:/opt/factorypulse/batch","./data:/opt/factorypulse/data","bronze_data:/opt/factorypulse/data/bronze"]
     depends_on:
       redis: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      backend: {condition: service_healthy}
     networks: [factorypulse]
     restart: unless-stopped
   backend:
@@ -182,3 +197,5 @@ volumes:
   redis_data:
   postgres_data:
   spark_checkpoints:
+  bronze_data:
+    name: factorypulse_bronze_data

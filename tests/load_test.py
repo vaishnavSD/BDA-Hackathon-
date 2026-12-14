@@ -3,20 +3,22 @@ import argparse
 import json
 import os
 import random
+import sys
 import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 
 import redis
 from confluent_kafka import Producer
 
+PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 from kafka.config import KAFKA_BOOTSTRAP_SERVERS
 from kafka.metrics import CounterReporter
-
-
-PROCESSED_KEY = "factorypulse:metrics:stream_processed_total"
-LATENCY_KEY = "factorypulse:metrics:e2e_latency_ms"
 
 
 def percentile(samples, value):
@@ -25,6 +27,24 @@ def percentile(samples, value):
     ordered = sorted(samples)
     index = min(len(ordered) - 1, int((len(ordered) - 1) * value + 0.999))
     return round(ordered[index], 2)
+
+
+def pipeline_rates(
+    processed_at_delivery_end,
+    processed_after_drain,
+    delivery_seconds,
+    total_run_seconds,
+):
+    return {
+        "stream_eps": round(
+            processed_at_delivery_end / max(delivery_seconds, 0.001),
+            2,
+        ),
+        "completion_eps": round(
+            processed_after_drain / max(total_run_seconds, 0.001),
+            2,
+        ),
+    }
 
 
 def build_event(index, run_id, production_ratio):
@@ -36,6 +56,8 @@ def build_event(index, run_id, production_ratio):
         "event_id": f"{run_id}-{index}",
         "event_time": now,
         "sent_at": now,
+        "load_test_run_id": run_id,
+        "load_test_index": index,
         "machine_id": machine_id,
         "plant_id": f"P{((machine_number - 1) % 3) + 1:02d}",
     }
@@ -70,15 +92,17 @@ def run_load_test(
 ):
     metrics = CounterReporter(redis_url)
     redis_client = redis.Redis.from_url(redis_url, decode_responses=True)
-    baseline = int(redis_client.get(PROCESSED_KEY) or 0)
     run_id = uuid.uuid4().hex
+    run_prefix = f"factorypulse:loadtest:{run_id}"
+    processed_key = f"{run_prefix}:processed"
+    errors_key = f"{run_prefix}:errors"
     delivery_latencies = deque(maxlen=100000)
     delivered = 0
     errors = 0
     attempted = 0
     started = time.perf_counter()
-    end_at = started + seconds
-    next_send_at = started
+    target_events = rate * seconds
+    producer_batch_size = max(1, min(100, rate // 100))
     interval = 1 / rate
 
     def on_delivery(error, _message, queued_at):
@@ -102,13 +126,16 @@ def run_load_test(
     })
 
     try:
-        while time.perf_counter() < end_at:
-            delay = next_send_at - time.perf_counter()
-            if delay > 0:
-                time.sleep(delay)
-            queued_at = time.perf_counter()
+        for index in range(target_events):
+            if index % producer_batch_size == 0:
+                scheduled_at = started + index * interval
+                delay = scheduled_at - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+
             topic, key, event = build_event(attempted, run_id, production_ratio)
             metrics.increment("simulator_events_total")
+            queued_at = time.perf_counter()
             while True:
                 try:
                     producer.produce(
@@ -122,55 +149,94 @@ def run_load_test(
                     break
                 except BufferError:
                     producer.poll(0.1)
-            producer.poll(0)
             attempted += 1
-            next_send_at += interval
-            now = time.perf_counter()
-            if next_send_at < now - interval:
-                next_send_at = now
+            if attempted % producer_batch_size == 0 or attempted == target_events:
+                producer.poll(0)
 
         production_seconds = time.perf_counter() - started
         pending = producer.flush(60)
+        delivery_seconds = time.perf_counter() - started
+        processed_at_delivery_end = int(redis_client.get(processed_key) or 0)
 
-        processed = int(redis_client.get(PROCESSED_KEY) or 0) - baseline
+        processed = processed_at_delivery_end
+        processing_errors = int(redis_client.get(errors_key) or 0)
+        wait_started = time.monotonic()
         if wait_for_processing:
             deadline = time.monotonic() + processing_timeout
-            while processed < delivered and time.monotonic() < deadline:
+            while (
+                processed + processing_errors < delivered
+                and time.monotonic() < deadline
+            ):
                 time.sleep(1)
-                processed = int(redis_client.get(PROCESSED_KEY) or 0) - baseline
+                processed = int(redis_client.get(processed_key) or 0)
+                processing_errors = int(redis_client.get(errors_key) or 0)
 
+        processing_seconds = time.monotonic() - wait_started
+        total_run_seconds = time.perf_counter() - started
+        rates = pipeline_rates(
+            processed_at_delivery_end,
+            processed,
+            delivery_seconds,
+            total_run_seconds,
+        )
         e2e_latencies = [
-            float(value)
-            for value in redis_client.lrange(LATENCY_KEY, 0, -1)
+            float(value) for value in redis_client.lrange(
+                f"{run_prefix}:e2e_latency_ms", 0, -1
+            )
+        ]
+        ai_latencies = [
+            float(value) for value in redis_client.lrange(
+                f"{run_prefix}:ai_latency_ms", 0, -1
+            )
         ]
         result = {
             "run_id": run_id,
+            "scope": "full_pipeline" if wait_for_processing else "producer_only",
             "target_eps": rate,
             "requested_seconds": seconds,
             "production_seconds": round(production_seconds, 2),
+            "delivery_seconds": round(delivery_seconds, 2),
             "attempted": attempted,
             "delivered": delivered,
             "delivery_errors": errors,
             "pending": pending,
             "simulator_eps": round(attempted / production_seconds, 2),
-            "kafka_eps": round(delivered / production_seconds, 2),
+            "kafka_eps": round(delivered / delivery_seconds, 2),
             "kafka_ack_p50_ms": percentile(delivery_latencies, 0.50),
             "kafka_ack_p95_ms": percentile(delivery_latencies, 0.95),
             "kafka_ack_p99_ms": percentile(delivery_latencies, 0.99),
             "processed": processed,
-            "stream_eps": round(processed / production_seconds, 2),
+            "processed_at_delivery_end": processed_at_delivery_end,
+            "processing_errors": processing_errors,
+            "processing_seconds": round(processing_seconds, 2),
+            "total_run_seconds": round(total_run_seconds, 2),
+            **rates,
             "e2e_p95_ms": percentile(e2e_latencies, 0.95),
+            "e2e_samples": len(e2e_latencies),
+            "ai_inference_p95_ms": percentile(ai_latencies, 0.95),
+            "ai_inference_samples": len(ai_latencies),
         }
-        passed = (
+        producer_passed = (
             result["simulator_eps"] >= rate * 0.95
             and result["kafka_eps"] >= rate * 0.95
             and errors == 0
             and pending == 0
-            and (not wait_for_processing or processed >= delivered)
         )
-        result["pass"] = passed
+        pipeline_passed = (
+            wait_for_processing
+            and processed + processing_errors >= delivered
+            and processing_errors == 0
+            and result["stream_eps"] >= rate * 0.95
+            and bool(e2e_latencies)
+            and result["e2e_p95_ms"] < 3000
+            and bool(ai_latencies)
+            and result["ai_inference_p95_ms"] < 500
+        )
+        result["producer_pass"] = producer_passed
+        result["pipeline_pass"] = pipeline_passed
+        result["pass"] = producer_passed and pipeline_passed
         print(json.dumps(result, indent=2, sort_keys=True))
-        return 0 if passed else 1
+        return 0 if result["pass"] else 1
     finally:
         metrics.close()
         redis_client.close()

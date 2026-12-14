@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Iterable
 
 import psycopg2
-from psycopg2.extras import execute_batch
+from psycopg2.extras import execute_values
 
 
 def connection():
@@ -66,6 +66,33 @@ def ensure_telemetry_table() -> None:
         )
 
 
+def ensure_prediction_table() -> None:
+    """Create the idempotent serving table for streaming risk scores."""
+    with cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS factorypulse_machine_predictions (
+                event_id TEXT PRIMARY KEY,
+                machine_id TEXT NOT NULL,
+                plant_id TEXT NOT NULL,
+                event_time TIMESTAMPTZ NOT NULL,
+                risk_score DOUBLE PRECISION NOT NULL,
+                risk_level TEXT NOT NULL,
+                recommendation TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                inference_ms DOUBLE PRECISION NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS ix_factorypulse_prediction_machine_time
+            ON factorypulse_machine_predictions (machine_id, event_time DESC)
+            """
+        )
+
+
 def load_machine_reference() -> dict[str, str]:
     """Read the authoritative machine-to-plant mapping from PostgreSQL."""
     with cursor() as cur:
@@ -98,16 +125,65 @@ def upsert_telemetry(rows: Iterable[dict]) -> int:
         return 0
 
     with cursor() as cur:
-        execute_batch(
+        execute_values(
             cur,
             """
             INSERT INTO factorypulse_telemetry_events (
                 event_id, machine_id, plant_id, event_time, temperature_c,
                 vibration_mm_s, rpm, current_a, pressure_bar, health, status
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES %s
             ON CONFLICT (event_id) DO NOTHING
             """,
             values,
             page_size=500,
         )
     return len(values)
+
+
+def upsert_predictions(rows: Iterable[dict]) -> int:
+    """Idempotently persist model scores by source event ID."""
+    values = prediction_values(rows)
+    if not values:
+        return 0
+    with cursor() as cur:
+        execute_values(
+            cur,
+            """
+            INSERT INTO factorypulse_machine_predictions (
+                event_id, machine_id, plant_id, event_time, risk_score,
+                risk_level, recommendation, model_version, inference_ms
+            ) VALUES %s
+            ON CONFLICT (event_id) DO UPDATE SET
+                risk_score = EXCLUDED.risk_score,
+                risk_level = EXCLUDED.risk_level,
+                recommendation = EXCLUDED.recommendation,
+                model_version = EXCLUDED.model_version,
+                inference_ms = EXCLUDED.inference_ms
+            """,
+            values,
+            page_size=500,
+        )
+    return len(values)
+
+
+def prediction_values(rows: Iterable[dict]) -> list[tuple]:
+    """Normalize model scores to the PostgreSQL serving-table contract."""
+    values = []
+    for row in rows:
+        event_time = row["event_time"]
+        if isinstance(event_time, str):
+            event_time = datetime.fromisoformat(event_time.replace("Z", "+00:00"))
+        values.append(
+            (
+                row["event_id"],
+                row["machine_id"],
+                row["plant_id"],
+                event_time,
+                row["risk_score"],
+                row["risk_level"],
+                row["recommendation"],
+                row["model_version"],
+                row["inference_ms"],
+            )
+        )
+    return values

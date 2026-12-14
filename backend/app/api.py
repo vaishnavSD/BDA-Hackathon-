@@ -5,6 +5,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from redis.asyncio import Redis
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -112,6 +113,67 @@ async def production_analytics():
         for key in keys: items.append({"plant_id":key.rsplit(":",1)[-1],"events":await client.hgetall(key)})
         return {"items":items,"available":bool(items),"message":"Live production event counts."}
     finally: await client.aclose()
+
+@router.get("/analytics/historical", tags=["analytics"])
+async def historical_analytics(
+    plant_id: Annotated[str | None, Query(min_length=1, max_length=255)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    session: AsyncSession = Depends(get_session),
+):
+    plant_filter = "WHERE plant_id = :plant_id" if plant_id is not None else ""
+    telemetry_query = text(
+        f"""
+        SELECT 'telemetry' AS metric_type, plant_id, window_start,
+               telemetry_events AS event_count, fault_events,
+               avg_temperature_c, max_temperature_c, avg_vibration_mm_s,
+               avg_health, CAST(NULL AS BIGINT) AS total_quantity,
+               CAST(NULL AS BIGINT) AS rejected_quantity
+        FROM factorypulse_telemetry_hourly
+        {plant_filter}
+        ORDER BY window_start DESC
+        LIMIT :limit
+        """
+    )
+    production_query = text(
+        f"""
+        SELECT 'production' AS metric_type, plant_id, window_start,
+               event_count, CAST(NULL AS BIGINT) AS fault_events,
+               CAST(NULL AS DOUBLE PRECISION) AS avg_temperature_c,
+               CAST(NULL AS DOUBLE PRECISION) AS max_temperature_c,
+               CAST(NULL AS DOUBLE PRECISION) AS avg_vibration_mm_s,
+               CAST(NULL AS DOUBLE PRECISION) AS avg_health,
+               total_quantity, rejected_quantity
+        FROM factorypulse_production_hourly
+        {plant_filter}
+        ORDER BY window_start DESC
+        LIMIT :limit
+        """
+    )
+    try:
+        parameters: dict[str, int | str] = {"limit": limit}
+        if plant_id is not None:
+            parameters["plant_id"] = plant_id
+        telemetry = await session.execute(telemetry_query, parameters)
+        production = await session.execute(production_query, parameters)
+        items = [dict(row) for row in telemetry.mappings().all()]
+        items.extend(dict(row) for row in production.mappings().all())
+        items.sort(key=lambda item: item["window_start"], reverse=True)
+        return {
+            "items": items[:limit],
+            "available": bool(items),
+            "message": (
+                "Hourly Silver/Gold metrics loaded from PostgreSQL."
+                if items
+                else "Historical analytics are waiting for an Airflow curation run."
+            ),
+        }
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        logger.warning("Historical analytics query failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="Historical analytics are temporarily unavailable.",
+        ) from exc
 
 @router.get("/predictions",tags=["predictions"])
 async def predictions():

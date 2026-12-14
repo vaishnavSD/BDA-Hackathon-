@@ -222,9 +222,55 @@ The current Compose stack starts Kafka, Redis, PostgreSQL, Spark master/worker, 
 5. Open the dashboard at `http://localhost:5173`, API docs at `http://localhost:8000/docs`, Airflow at `http://localhost:8082` and Spark UI at `http://localhost:8080`.
 6. Confirm actual data in Redis, PostgreSQL and Parquet before treating the pipeline as accepted.
 
-The Spark streaming process validates event ranges, applies event-time watermarks and event-ID deduplication, enriches events against the PostgreSQL machine registry, writes unknown machine references and invalid telemetry/production values to the Kafka DLQ, stores Bronze Parquet and Redis live state, and persists telemetry events idempotently into the PostgreSQL `factorypulse_telemetry_events` table. The FastAPI live-metrics endpoint reads this table and falls back to Redis if the PostgreSQL query is unavailable.
+The Spark service runs one checkpointed Structured Streaming query per input topic (machine telemetry and production). Each query parses and validates raw records, applies five-minute event-time watermarks and event-ID deduplication, and routes malformed, invalid, or unknown-machine records to the Kafka DLQ and a local Parquet DLQ. Valid records write batch-idempotent Bronze Parquet, Redis live state, and idempotent PostgreSQL telemetry/prediction tables. Redis uses an atomic per-event script so retry markers and side effects cannot drift apart. Production windows are written in the same production micro-batch rather than by a second consumer query.
 
-The batch DAG currently runs the AI4I 2020 CSV through Bronze, Silver, a Silver quality gate and Gold. The CSV must be placed at `batch/data/raw/ai4i2020.csv` before the DAG can succeed.
+Live Bronze Parquet uses the shared `factorypulse_bronze_data` Docker volume mounted by Spark and Airflow, avoiding per-file writes through the Windows/OneDrive bind mount. For an existing installation, copy existing Bronze files into the new volume once before starting the updated stack:
+
+```powershell
+$bronze = (Resolve-Path .\data\bronze).Path
+docker volume create factorypulse_bronze_data
+docker run --rm --mount "type=bind,source=$bronze,target=/source,readonly" --mount "type=volume,source=factorypulse_bronze_data,target=/target" alpine:3.21 sh -c "cp -a /source/. /target/"
+```
+
+Airflow exposes two hourly DAGs. `factorypulse_bronze_silver_gold` processes the supplied AI4I 2020 CSV through Bronze, Silver, a fail-fast quality gate and Gold. `factorypulse_live_bronze_silver_gold` curates live Bronze Parquet into Silver/Gold Parquet and idempotent PostgreSQL hourly analytics. The CSV must be placed at `batch/data/raw/ai4i2020.csv` before running the first DAG.
+
+### Train predictive maintenance and measure the pipeline
+
+The raw AI4I CSV and trained model artifact are intentionally not committed. After placing the CSV at the path above, install the model requirements and train/evaluate a real-data model:
+
+```powershell
+python -m pip install -r ml_models/requirements.txt
+python ml_models/train_model.py --input batch/data/raw/ai4i2020.csv
+```
+
+The model uses RPM, the feature shared by the AI4I label set and live telemetry, and writes the artifact/model card under `ml_models/artifacts/` (ignored by Git). Spark loads that artifact when it is present; absent artifacts disable AI scoring explicitly rather than emitting synthetic predictions. The model card reports held-out ROC-AUC, average precision, the review threshold, and the limitations of benchmark-only training. Review and validate model thresholds with plant-specific labeled data before operational use.
+
+Run the 1,000 EPS gate first, only after the stream has caught up to Kafka and the services and model are ready. Keep the actual run output in `evidence/`:
+
+```powershell
+$evidence = "evidence\checkpoint3-1000eps-600s-$(Get-Date -Format yyyyMMdd-HHmmss).log"
+python tests/load_test.py --rate 1000 --seconds 600 --wait-for-processing --processing-timeout 900 2>&1 | Tee-Object -FilePath $evidence
+if ($LASTEXITCODE -ne 0) { throw "The 1,000 EPS full-pipeline gate failed; inspect $evidence" }
+```
+
+Do not run the final 5,000 EPS gate unless the 1,000 EPS gate passes. Save its raw output separately:
+
+```powershell
+$evidence = "evidence\final-5000eps-600s-$(Get-Date -Format yyyyMMdd-HHmmss).log"
+python tests/load_test.py --rate 5000 --seconds 600 --wait-for-processing --processing-timeout 900 2>&1 | Tee-Object -FilePath $evidence
+if ($LASTEXITCODE -ne 0) { throw "The 5,000 EPS full-pipeline gate failed; inspect $evidence" }
+```
+
+The report uses a unique run ID in every event and reports only that run's delivered/processed/error counts, Kafka acknowledgement p50/p95/p99, end-to-end p95, and model inference p95. A full-pipeline pass requires all delivered events to be processed, zero DLQ processing errors, throughput at least 95% of target, end-to-end p95 below 3 seconds, and AI inference p95 below 500 ms. The streaming checkpoint namespace is versioned so state-partition changes can be rolled out without reusing an incompatible Spark state store; PostgreSQL event IDs, Redis retry markers, and batch output paths make replay idempotent. The local single-broker Compose stack does not prove production HA.
+
+Run the application tests and dashboard build:
+
+```powershell
+python -m pytest -q tests
+Push-Location backend; python -m pytest -q; Pop-Location
+Push-Location frontend; npm run build; Pop-Location
+docker compose config -q
+```
 
 ## Getting the project on your local machine (collaborators)
 
@@ -362,9 +408,9 @@ docker compose down
 - Keep credentials, local environment files, generated datasets, checkpoints and large model artifacts out of Git.
 - Add tests and update documentation with each completed module.
 
-## Planned AWS deployment
+## AWS deployment preparation
 
-After local integration and testing, deploy the same logical components to AWS. The planned mapping is:
+The AWS target mapping is:
 - Kafka: Amazon MSK (or a self-managed Kafka setup if direct broker-failure control is required for the demonstration).
 - Spark: Amazon EMR.
 - Data lake: Amazon S3 with Parquet.
@@ -374,8 +420,8 @@ After local integration and testing, deploy the same logical components to AWS. 
 - Frontend: Amazon S3 and CloudFront.
 - Monitoring: Amazon CloudWatch.
 
-AWS resources, networking, IAM permissions, deployment scripts and cost controls will be documented in a later infrastructure phase. Never commit AWS access keys or credentials.
+The private S3 lake foundation is described in [deploy/aws/README.md](deploy/aws/README.md) and provisioned with Terraform under `deploy/aws/terraform/`. MSK, EMR, ElastiCache, RDS, MWAA and ECS provisioning still requires an account-specific VPC/security design, reviewed IAM policies, Secrets Manager entries and cost approval. Never commit AWS access keys or credentials.
 
 ## Current status
 
-The repository contains a local Docker Compose application stack, simulator producers, Kafka topic bootstrap, Spark streaming and batch ETL code, Redis live state, PostgreSQL-backed API, Airflow DAG and React dashboard. This is still an integration-stage project: the full stack has not yet been validated on a developer machine, the AI4I CSV is not committed, the ML model is not yet connected to live inference, and the two distinct user/operations views plus performance/recovery acceptance tests remain pending. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for the current gap list and verification status.
+Checkpoint 4 includes unified checkpointed streaming, DLQ routing, retry-safe sinks, live Bronze/Silver/Gold Parquet curation, Airflow validation, and historical PostgreSQL serving. Checkpoint 5 includes real-data model training/inference, risk and anomaly dashboard output, run-specific load testing, and AWS data-lake configuration. Full 5,000 EPS/10-minute throughput, restart recovery, and AWS service deployment remain acceptance gates until exercised and recorded in the target environment. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for current evidence and limitations.
